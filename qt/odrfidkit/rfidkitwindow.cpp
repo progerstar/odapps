@@ -2325,7 +2325,7 @@ void RFIDKitWindow::currentReaderInvalidated()
 void RFIDKitWindow::about()
 {
     QMessageBox::about(this,tr("ODRFIDKit"),
-                       tr("OpenDev RFID Toolkit v%1").arg(ODRFIDKIT_VERSION) %
+                       tr("UnitX RFID Toolkit v%1").arg(ODRFIDKIT_VERSION) %
                        QStringLiteral("<br>") %
                        tr("Developed by: Open Development LLC") %
                        QStringLiteral(" ") % QString(QChar(0x00A9)) % QString::fromLatin1(__DATE__ + 7) %

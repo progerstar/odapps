@@ -2303,7 +2303,7 @@ impl App {
         style::sub(
             ui,
             tr(
-                "OpenDev RFID configuration utility for ODRFID-485 readers with firmware 4.x over Modbus RTU.",
+                "UnitX RFID configuration utility for ODRFID-485 readers with firmware 4.x over Modbus RTU.",
             ),
         );
         ui.horizontal(|ui| {

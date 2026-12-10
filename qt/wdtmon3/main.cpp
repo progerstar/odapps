@@ -105,7 +105,7 @@ int main(int argc, char *argv[])
 
     ThemeDetector::init(&parser, "theme/dark");
     QScopedPointer<QTranslator> app_tr(QLANG::installLanguage(&app));
-    QScopedPointer<QAutoStarter> astarter_instance(new QAutoStarter("OpenDevWdtmon3", ":/wdtmon3.png", &app));
+    QScopedPointer<QAutoStarter> astarter_instance(new QAutoStarter("UnitXWdtmon3", ":/wdtmon3.png", &app));
     QScopedPointer<ProcessWatcher> pwatcher_instance(new ProcessWatcher(&app));
 
     QQuickStyle::setStyle("Material");

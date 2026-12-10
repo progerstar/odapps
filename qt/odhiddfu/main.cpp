@@ -32,7 +32,7 @@ int main(int argc, char *argv[])
     QCommandLineParser parser;
     parser.addVersionOption();
     parser.addHelpOption();
-    parser.setApplicationDescription("OpenDev DFU capable devices upgrade utility.");
+    parser.setApplicationDescription("UnitX DFU capable devices upgrade utility.");
 
     ThemeDetector::addOptions(parser);
 

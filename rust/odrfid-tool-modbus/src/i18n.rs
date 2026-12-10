@@ -407,7 +407,7 @@ fn russian(en: &str) -> Option<&'static str> {
         "Light" => "Светлая",
         "Dark" => "Тёмная",
         "About" => "О программе",
-        "OpenDev RFID configuration utility for ODRFID-485 readers with firmware 4.x over Modbus RTU." => {
+        "UnitX RFID configuration utility for ODRFID-485 readers with firmware 4.x over Modbus RTU." => {
             "Утилита настройки считывателей OD RFID: ODRFID-485 с прошивкой 4.x по Modbus RTU."
         }
         "Uses egui, serialport, the Inter font and Phosphor icons." => {

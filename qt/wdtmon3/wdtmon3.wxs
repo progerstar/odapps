@@ -16,7 +16,7 @@
       <Condition Message='This application only runs on Windows Vista and above'>VersionNT >= 600</Condition>
 
       <Property Id="INSTALLDIR">
-        <IniFileSearch Id=OpenDevIniFile' Type='directory' Name='WatchdogMonitor3.ini' Section='Sample' Key='InstallDir' Field='1' />
+        <IniFileSearch Id='UnitXIniFile' Type='directory' Name='WatchdogMonitor3.ini' Section='Sample' Key='InstallDir' Field='1' />
        </Property>
 
       <Directory Id='TARGETDIR' Name='SourceDir'>

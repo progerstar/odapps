@@ -413,7 +413,7 @@
     </message>
     <message>
         <location filename="odrfidconfig.cpp" line="714"/>
-        <source>OpenDev RFID Configuration Utility v%1 (Modbus)</source>
+        <source>UnitX RFID Configuration Utility v%1 (Modbus)</source>
         <translation>Утилита настройки считывателя OD RFID (Modbus). Версия %1</translation>
     </message>
     <message>

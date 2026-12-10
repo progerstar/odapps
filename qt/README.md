@@ -1,4 +1,4 @@
-# OpenDev Qt applications
+# UnitX Qt applications
 
 Qt 5 applications and their shared source libraries:
 

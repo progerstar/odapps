@@ -14,7 +14,7 @@
 #define VER_LEGALTRADEMARKS1_STR    "All Rights Reserved"
 #define VER_LEGALTRADEMARKS2_STR    VER_LEGALTRADEMARKS1_STR
 #define VER_ORIGINALFILENAME_STR    "odrfidconfigm.exe"
-#define VER_PRODUCTNAME_STR         "OpenDev RFID Configuration App (Modbus)"
+#define VER_PRODUCTNAME_STR         "UnitX RFID Configuration App (Modbus)"
 
 #define VER_COMPANYDOMAIN_STR       "unitx.pro"
 

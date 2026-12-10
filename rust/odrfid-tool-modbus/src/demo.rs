@@ -670,7 +670,7 @@ impl FakeReader {
             0x2B if !self.legacy && pdu.len() == 4 && pdu[1] == 0x0E => {
                 let serial = format!("{:012X}", self.serial);
                 let objects: [(u8, &[u8]); 5] = [
-                    (0, b"OpenDev"),
+                    (0, b"UnitX"),
                     (1, b"ODRFID (ModBus)"),
                     (2, b"4.0F"),
                     (0x80, serial.as_bytes()),

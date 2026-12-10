@@ -719,7 +719,7 @@ void ODRFIDConfig::on_fwTool_clicked()
 void ODRFIDConfig::about()
 {
     QMessageBox::about(this,tr("ODRFIDCfgM"),
-                       tr("OpenDev RFID Configuration Utility v%1 (Modbus)").arg(ODRFIDCFG_VERSION)+
+                       tr("UnitX RFID Configuration Utility v%1 (Modbus)").arg(ODRFIDCFG_VERSION)+
                        QStringLiteral("<br>")+
                        tr("Developed by: Open Development LLC")+
                        QStringLiteral(" ")+QString(QChar(0x00A9))+QStringLiteral("2020")+

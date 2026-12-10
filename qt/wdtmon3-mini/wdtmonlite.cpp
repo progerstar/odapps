@@ -14,11 +14,11 @@
 #endif
 
 #ifdef Q_OS_WIN
-#define AutoStarter (QAutoStarter("OpenDevWdtmon3Mini",":/images/wdtmon3_lite.png",this))
+#define AutoStarter (QAutoStarter("UnitXWdtmon3Mini",":/images/wdtmon3_lite.png",this))
 #endif
 
 #ifdef Q_OS_LINUX
-#define AutoStarter (QAutoStarter("OpenDev-Wdtmon3-Lite",":/images/wdtmon3_lite.png",this))
+#define AutoStarter (QAutoStarter("UnitX-Wdtmon3-Lite",":/images/wdtmon3_lite.png",this))
 #endif
 
 #ifdef Q_OS_WIN

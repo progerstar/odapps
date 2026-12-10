@@ -558,7 +558,7 @@ void ODRFIDConfig::on_actionRussian_triggered()
 void ODRFIDConfig::about()
 {
     QMessageBox::about(this, tr("ODRFID Config"),
-                       tr("OpenDev RFID Configuration Utility v%1").arg(ODRFIDCFG_VERSION) %
+                       tr("UnitX RFID Configuration Utility v%1").arg(ODRFIDCFG_VERSION) %
                        QStringLiteral("<br>") %
                        tr("Developed by: Open Development LLC") %
                        QStringLiteral(" ") % QString(QChar(0x00A9)) % QStringLiteral("2022") %

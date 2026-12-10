@@ -27,11 +27,11 @@
 #endif
 
 #ifdef Q_OS_WIN
-#define AutoStarter QAutoStarter("OpenDevIOSenMon",":/iosenmon.png",0)
+#define AutoStarter QAutoStarter("UnitXIOSenMon",":/iosenmon.png",0)
 #endif
 
 #ifdef Q_OS_LINUX
-#define AutoStarter QAutoStarter("OpenDev-IOSenMon",":/iosenmon.png",0)
+#define AutoStarter QAutoStarter("UnitX-IOSenMon",":/iosenmon.png",0)
 #endif
 
 static const char* journalStrings[] = {

@@ -364,5 +364,5 @@ jobs:
               --repo "$GITHUB_REPOSITORY" \
               --verify-tag \
               --generate-notes \
-              --title "OpenDev Qt applications $SUITE_VERSION"
+              --title "UnitX Qt applications $SUITE_VERSION"
           fi

@@ -720,7 +720,7 @@ All the current changes will be lost!</source>
     </message>
     <message>
         <location filename="odrfidconfig.cpp" line="471"/>
-        <source>OpenDev RFID Configuration Utility v%1</source>
+        <source>UnitX RFID Configuration Utility v%1</source>
         <translation>Утилита настройки RFID-считывателей ODRFID (версия %1)</translation>
     </message>
     <message>

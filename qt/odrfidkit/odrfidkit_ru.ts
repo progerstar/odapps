@@ -3861,8 +3861,8 @@ Write changes to the tag?</source>
     </message>
     <message>
         <location filename="rfidkitwindow.cpp" line="2347"/>
-        <source>OpenDev RFID Toolkit v%1</source>
-        <translation>OpenDev RFID Toolkit v%1</translation>
+        <source>UnitX RFID Toolkit v%1</source>
+        <translation>UnitX RFID Toolkit v%1</translation>
     </message>
     <message>
         <location filename="rfidkitwindow.cpp" line="2349"/>

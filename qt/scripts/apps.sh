@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 
 if (( BASH_VERSINFO[0] < 4 )); then
-    printf '%s\n' 'OpenDev Qt packaging scripts require Bash 4 or newer.' >&2
+    printf '%s\n' 'UnitX Qt packaging scripts require Bash 4 or newer.' >&2
     if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
         return 2
     fi
@@ -94,12 +94,12 @@ declare -A APP_DISPLAY_NAMES=(
 
 declare -A APP_DESCRIPTIONS=(
     [odrfidkit]="Read and edit RFID tags"
-    [odrfidcfg]="Configure OpenDev RFID readers"
-    [odrfidcfgM]="Configure OpenDev Modbus RFID readers"
-    [odhiddfu]="Update firmware on OpenDev DFU devices"
-    [wdtmon3]="Monitor and configure OpenDev USB watchdogs"
-    [wdtmon3-mini]="Monitor OpenDev USB watchdogs"
-    [iosenmon]="Monitor OpenDev IoT sensors"
+    [odrfidcfg]="Configure UnitX RFID readers"
+    [odrfidcfgM]="Configure UnitX Modbus RFID readers"
+    [odhiddfu]="Update firmware on UnitX DFU devices"
+    [wdtmon3]="Monitor and configure UnitX USB watchdogs"
+    [wdtmon3-mini]="Monitor UnitX USB watchdogs"
+    [iosenmon]="Monitor UnitX IoT sensors"
 )
 
 declare -A APP_ICONS=(
