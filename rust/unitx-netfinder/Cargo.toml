@@ -1,0 +1,18 @@
+[package]
+name = "unitx-netfinder"
+version = "0.1.0"
+edition = "2024"
+description = "Поиск веб-интерфейсов устройств UnitX через DNS-SD"
+publish = false
+
+[dependencies]
+eframe = { version = "0.37", default-features = false, features = ["default_fonts", "glow", "clipboard", "wayland", "x11"] }
+mdns-sd = { version = "0.23.1", default-features = false }
+simple-dns = "0.13.1"
+socket2 = "0.6"
+webbrowser = "1.2"
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+serde_json = "1"
+
+[profile.release]
+strip = true

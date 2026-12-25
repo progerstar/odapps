@@ -1,0 +1,40 @@
+name: unitx-netfinder
+
+# Builds rust/unitx-netfinder/ on every change and publishes a GitHub Release for a
+# unitx-netfinder-v<version> tag. The steps are in rust-app.yml; the release does not
+# become "Latest", which stays on the Qt applications.
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "unitx-netfinder-v*"
+    paths:
+      - "rust/unitx-netfinder/**"
+      - "rust/scripts/**"
+      - ".github/workflows/unitx-netfinder.yml"
+      - ".github/workflows/rust-app.yml"
+  pull_request:
+    paths:
+      - "rust/unitx-netfinder/**"
+      - "rust/scripts/**"
+      - ".github/workflows/unitx-netfinder.yml"
+      - ".github/workflows/rust-app.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: unitx-netfinder-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  app:
+    uses: ./.github/workflows/rust-app.yml
+    with:
+      app: unitx-netfinder
+    # Only the release job of rust-app.yml uses the write access.
+    permissions:
+      contents: write

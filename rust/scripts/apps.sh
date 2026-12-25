@@ -9,12 +9,14 @@
 declare -gA APP_DESCRIPTIONS=(
     [odrfid-tool-modbus]="ODRFID-RS485 reader configuration over Modbus RTU"
     [wdtmon-rs]="USB WatchDog monitor over USB HID"
+    [unitx-netfinder]="Local web interface discovery via mDNS and DNS-SD"
 )
 
 # shellcheck disable=SC2034
 declare -gA APP_BUNDLE_IDS=(
     [odrfid-tool-modbus]="ru.open-dev.odrfid-tool-modbus"
     [wdtmon-rs]="ru.open-dev.wdtmon-rs"
+    [unitx-netfinder]="ru.open-dev.unitx-netfinder"
 )
 
 # PNG artwork, relative to rust/<app>/. Square, 256 px or larger.
@@ -22,6 +24,7 @@ declare -gA APP_BUNDLE_IDS=(
 declare -gA APP_ICONS=(
     [odrfid-tool-modbus]="assets/icon-256.png"
     [wdtmon-rs]="assets/icon-512.png"
+    [unitx-netfinder]="assets/icon-256.png"
 )
 
 # Where the release notes send the reader.
@@ -29,9 +32,10 @@ declare -gA APP_ICONS=(
 declare -gA APP_DOCS=(
     [odrfid-tool-modbus]="https://unitx.pro/docs/rfid-nfc/odrfid-tool-modbus/"
     [wdtmon-rs]="https://unitx.pro/docs/watchdog/manual/"
+    [unitx-netfinder]="https://github.com/progerstar/odapps/blob/main/rust/unitx-netfinder/README.md"
 )
 
-ALL_APP_NAMES=(odrfid-tool-modbus wdtmon-rs)
+ALL_APP_NAMES=(odrfid-tool-modbus wdtmon-rs unitx-netfinder)
 
 rust_root()
 {
