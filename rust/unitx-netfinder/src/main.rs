@@ -426,7 +426,7 @@ mod tests {
         );
         let address = &devices.0[0];
         let ctx = egui::Context::default();
-        let _ = ctx.run_ui(
+        let output = ctx.run_ui(
             RawInput {
                 screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(724., 422.))),
                 ..Default::default()
@@ -435,6 +435,7 @@ mod tests {
                 row(ui, address);
             },
         );
+        output.drop_without_applying_deltas();
         for (index, action) in [Action::Copy, Action::Info, Action::Open]
             .iter()
             .enumerate()
@@ -455,9 +456,10 @@ mod tests {
                     ],
                     ..Default::default()
                 };
-                let _ = ctx.run_ui(input, |ui| {
+                let output = ctx.run_ui(input, |ui| {
                     selected = row(ui, address).or(selected);
                 });
+                output.drop_without_applying_deltas();
             }
             assert_eq!(selected.as_ref(), Some(action));
         }
