@@ -1,5 +1,4 @@
-//! The frame log of the Qt version's log window: what went out on the line
-//! and what came back, as bytes actually sent and received.
+//! The frame log records attempted transmissions and received bytes.
 
 use std::collections::VecDeque;
 use std::fmt::Write as _;
@@ -17,11 +16,20 @@ pub enum Dir {
     Note,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Export {
+    Masked,
+    Full,
+}
+
 #[derive(Clone, Debug)]
 pub struct Entry {
     pub time: DateTime<Local>,
     pub dir: Dir,
     pub text: String,
+    /// A frame's public header, prepared before requests and replies can be
+    /// separated by filtering, pausing the log or evicting old entries.
+    masked: Option<String>,
     /// Routine polling, hidden unless asked for.
     pub background: bool,
 }
@@ -51,7 +59,7 @@ impl Traffic {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn push(&self, dir: Dir, text: String, background: bool) {
+    fn push(&self, dir: Dir, text: String, masked: Option<String>, background: bool) {
         let mut inner = self.lock();
         if inner.paused {
             return;
@@ -63,16 +71,26 @@ impl Traffic {
             time: Local::now(),
             dir,
             text,
+            masked,
             background,
         });
     }
 
-    pub fn add(&self, dir: Dir, bytes: &[u8], background: bool) {
-        self.push(dir, hex(bytes), background);
+    /// Only the first `public` bytes of a frame can go into a masked export.
+    pub fn add(&self, dir: Dir, bytes: &[u8], public: usize, background: bool) {
+        let masked = (public < bytes.len()).then(|| {
+            let mut prefix = hex(&bytes[..public]);
+            if !prefix.is_empty() {
+                prefix.push(' ');
+            }
+            prefix.push_str("[masked]");
+            prefix
+        });
+        self.push(dir, hex(bytes), masked, background);
     }
 
     pub fn note(&self, text: &str, background: bool) {
-        self.push(Dir::Note, text.to_string(), background);
+        self.push(Dir::Note, text.to_string(), None, background);
     }
 
     pub fn snapshot(&self, with_background: bool) -> Vec<Entry> {
@@ -106,7 +124,7 @@ pub fn arrow(dir: Dir) -> &'static str {
 }
 
 /// Tab-separated, as the Qt log window exported it.
-pub fn export(entries: &[Entry]) -> String {
+pub fn export(entries: &[Entry], mode: Export) -> String {
     let mut out = String::from("#Time\tDirection\tData\n");
     for e in entries {
         let _ = writeln!(
@@ -114,7 +132,10 @@ pub fn export(entries: &[Entry]) -> String {
             "{}\t{}\t{}",
             e.time.format("%Y-%m-%d %H:%M:%S%.3f"),
             arrow(e.dir),
-            e.text
+            match mode {
+                Export::Masked => e.masked.as_ref().unwrap_or(&e.text),
+                Export::Full => &e.text,
+            }
         );
     }
     out
@@ -127,14 +148,14 @@ mod tests {
     #[test]
     fn keeps_order_filters_and_exports() {
         let t = Traffic::default();
-        t.add(Dir::Tx, &[0x5F, 0x04, 0x00, 0x01], false);
-        t.add(Dir::Rx, &[0x5F], true);
+        t.add(Dir::Tx, &[0x5F, 0x04, 0x00, 0x01], 4, false);
+        t.add(Dir::Rx, &[0x5F], 0, true);
         t.note("no answer", false);
         assert_eq!(t.snapshot(true).len(), 3);
         let shown = t.snapshot(false);
         assert_eq!(shown.len(), 2);
         assert_eq!(shown[0].text, "5F 04 00 01");
-        let text = export(&shown);
+        let text = export(&shown, Export::Masked);
         assert!(text.starts_with("#Time\tDirection\tData\n"));
         assert!(text.contains("\t>>\t5F 04 00 01\n"));
         assert!(text.contains("\t--\tno answer\n"));

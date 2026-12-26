@@ -60,16 +60,25 @@ exe=
 binary="${target_dir}/release/${app}${exe}"
 [[ -f "${binary}" ]] || { printf 'Cargo did not build %s\n' "${binary}" >&2; exit 1; }
 
-# `--version` is answered before any window opens: a cheap check that the
-# packaged binary starts and is the expected version.
+# The applications handle --version before opening a window.
 check_version()
 {
-    local output
-    output=$("$@" --version 2>&1) || { printf '%s --version failed: %s\n' "$*" "${output}" >&2; return 1; }
-    [[ "${output}" == *"${app} ${version}"* ]] || {
-        printf 'Unexpected version output from %s: %s\n' "$*" "${output}" >&2
+    local output expected="${app} ${version}"
+    # Keep trailing newlines so a blank line differs from no output at all.
+    output=$("$1" --version && printf .) || {
+        printf '%s --version failed\n' "$1" >&2
         return 1
     }
+    output=${output%.}
+    # A Windows GUI executable may have no stdout when run through a pipe.
+    if [[ "${platform}" == windows && -z "${output}" ]]; then
+        return 0
+    fi
+    case "${output}" in
+        "${expected}"|"${expected}"$'\n'|"${expected}"$'\r\n') return 0 ;;
+    esac
+    printf 'Expected %q from %s --version, got %q\n' "${expected}" "$1" "${output}" >&2
+    return 1
 }
 
 package_linux()
@@ -131,9 +140,7 @@ package_linux()
 package_windows()
 {
     local artifact
-    # A GUI-subsystem binary may print nothing to a pipe: the exit status is
-    # what counts here.
-    "${binary}" --version >/dev/null 2>&1 || { printf '%s --version failed\n' "${binary}" >&2; exit 1; }
+    check_version "${binary}"
     staging=$(mktemp -d "${dist_dir}/.${app}.zip.XXXXXX")
     cp -- "${binary}" "${staging}/${app}.exe"
     artifact="${dist_dir}/${app}-${version}-windows-x86_64.zip"

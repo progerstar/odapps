@@ -1,8 +1,8 @@
 [package]
 name = "odrfid-tool-modbus"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.95"
 description = "ODRFID-485 configuration utility over Modbus RTU (egui rewrite of the Qt odrfidcfgM for firmware 4.0)"
 license = "GPL-3.0-or-later"
 publish = false

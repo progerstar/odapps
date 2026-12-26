@@ -170,6 +170,7 @@ fn reason(status: u16) -> &'static str {
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        409 => "Conflict",
         413 => "Payload Too Large",
         421 => "Misdirected Request",
         431 => "Request Header Fields Too Large",
@@ -341,8 +342,18 @@ fn action(request: &HttpRequest, ctx: &WebContext) -> Response {
         return Response::empty(403);
     }
     let st = ctx.engine.status().clone();
-    if st.link != Link::Connected {
+    let Some(serial) = st.serial.as_ref().filter(|_| st.link == Link::Connected) else {
         return Response::empty(503);
+    };
+    // Both forms name the device shown to the user. Legacy scripts omit
+    // this field, so bind their commands to the device serving this POST.
+    if form_value(&body, "serial").is_some_and(|target| target != *serial) {
+        return Response {
+            body: tr("The watchdog changed. Command canceled.")
+                .as_bytes()
+                .to_vec(),
+            ..Response::empty(409)
+        };
     }
     let tests = st.has_tests();
     // The page's buttons ask first; `reset=1` / `hreset=1` act at once, as
@@ -364,7 +375,10 @@ fn action(request: &HttpRequest, ctx: &WebContext) -> Response {
     } else {
         return Response::empty(400);
     };
-    ctx.engine.send(Request::Command(command));
+    ctx.engine.send(Request::Command {
+        serial: serial.clone(),
+        command,
+    });
     Response::redirect(&format!("/?done={done}"))
 }
 
@@ -508,6 +522,11 @@ fn page(st: &Status, ctx: &WebContext, body: Body) -> String {
     let data = st.data.filter(|_| connected);
     let serial = st.serial.clone().unwrap_or_default();
     let token = esc(&ctx.token);
+    let fields = format!(
+        "<input type=hidden name=token value=\"{token}\">\
+         <input type=hidden name=serial value=\"{}\">",
+        esc(&serial)
+    );
     let mut main = String::new();
     match body {
         Body::Confirm(power) => {
@@ -525,11 +544,11 @@ fn page(st: &Status, ctx: &WebContext, body: Body) -> String {
                 )
             };
             main.push_str(&format!(
-                "<section class=flash><h2>{}</h2><p>{}</p><form method=post action=/>\
-                 <input type=hidden name=token value=\"{token}\">\
+                "<section class=flash><h2>{} · {}</h2><p>{}</p><form method=post action=/>{fields}\
                  <button class=danger type=submit name={field} value=1>{}</button>\
                  <a class=link href=/>{}</a></form></section>",
                 esc(tr("Confirm")),
+                esc(&serial),
                 esc(question),
                 esc(label),
                 esc(tr("Cancel")),
@@ -614,7 +633,7 @@ fn page(st: &Status, ctx: &WebContext, body: Body) -> String {
                     ));
                 }
                 main.push_str(&format!(
-                    "<section><form method=post action=/><input type=hidden name=token value=\"{token}\">{buttons}</form></section>"
+                    "<section><form method=post action=/>{fields}{buttons}</form></section>"
                 ));
             }
         }
@@ -688,6 +707,44 @@ mod tests {
         assert_eq!(form_value("token=a+b", "token").as_deref(), Some("a b"));
         assert_eq!(form_value("x=%zz%4", "x").as_deref(), Some("%zz%4"));
         assert_eq!(form_value("ping=1", "reset"), None);
+    }
+
+    #[test]
+    fn web_forms_keep_the_original_watchdog_and_scripts_target_the_current_one() {
+        let (engine, rx) = EngineLink::channel();
+        *engine.status() = Status {
+            link: Link::Connected,
+            firmware: crate::hid::Firmware::parse(b"\x021.8U"),
+            serial: Some("AAA".into()),
+            ..Default::default()
+        };
+        let ctx = WebContext {
+            engine,
+            token: "test".into(),
+            started: Instant::now(),
+        };
+        let post = |fields: &str| {
+            let body = format!("token=test&{fields}");
+            let raw = format!(
+                "POST / HTTP/1.1\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            action(&read_request(&mut raw.as_bytes()).unwrap(), &ctx)
+        };
+        let hidden = "name=serial value=\"AAA\"";
+        assert!(page(&ctx.engine.status(), &ctx, Body::Status(None)).contains(hidden));
+        let confirm = post("serial=AAA&ask=reset");
+        assert_eq!(confirm.status, 200);
+        assert!(std::str::from_utf8(&confirm.body).unwrap().contains(hidden));
+        ctx.engine.status().serial = Some("BBB".into());
+        assert_eq!(post("serial=AAA&ask=reset").status, 409);
+        assert_eq!(post("serial=AAA&reset=1").status, 409);
+        assert!(rx.try_recv().is_err());
+        assert_eq!(post("hreset=1").status, 303);
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            Request::Command { serial, command: Command::TestPowerCycle } if serial == "BBB"
+        ));
     }
 
     #[test]

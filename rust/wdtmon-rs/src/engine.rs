@@ -2,6 +2,7 @@
 //! heartbeat and reads the device state. The heartbeat never depends on the
 //! window being shown.
 
+use std::collections::HashMap;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
@@ -65,10 +66,16 @@ impl EngineConfig {
 
 pub enum Request {
     Configure(EngineConfig),
-    /// A command from the user or the web page.
-    Command(Command),
+    /// The device can change between a click and delivery on this queue.
+    Command {
+        serial: String,
+        command: Command,
+    },
     /// Store new device settings (Pro2 1.8U with HID writes).
-    WriteSettings(Settings),
+    WriteSettings {
+        serial: String,
+        settings: Settings,
+    },
     Rescan,
     /// Suspends the Pro2's timer ahead of quitting; answers whether it got
     /// there.
@@ -115,6 +122,8 @@ pub enum Writing {
     Ready,
     /// A write is waiting for the device to store it.
     Saving,
+    /// The fast polling period ended. Heartbeats still check the outcome.
+    Unconfirmed,
     /// This firmware takes no settings over HID.
     Unsupported,
 }
@@ -143,6 +152,10 @@ pub struct Status {
     /// The connected Pro2 has its timer suspended.
     pub paused: bool,
     pub writing: Writing,
+    /// Settings requests in the queue or still waiting for the HID transfer.
+    pub queued_writes: usize,
+    /// An offline watchdog may restart its timer after a settings write.
+    pub interrupted_write: bool,
     pub notices: Vec<Notice>,
 }
 
@@ -163,8 +176,20 @@ impl Status {
         self.model() == Some(Model::Pro2)
     }
 
-    /// Quitting now leaves a counting timer behind: `Some(minutes)`.
+    pub fn serving(&self, serial: &str) -> bool {
+        self.connected() && self.serial.as_deref() == Some(serial)
+    }
+
+    pub fn write_in_progress(&self) -> bool {
+        self.queued_writes != 0 || matches!(self.writing, Writing::Saving | Writing::Unconfirmed)
+    }
+
+    /// Quitting now may leave a counting timer behind. Zero means unknown.
     pub fn timer_left_running(&self) -> Option<u8> {
+        // A queued write may arm a previously disabled or paused timer.
+        if self.interrupted_write || self.write_in_progress() {
+            return Some(0);
+        }
         if self.model() != Some(Model::Pro2) || self.paused {
             return None;
         }
@@ -184,8 +209,22 @@ pub struct EngineLink {
 }
 
 impl EngineLink {
+    pub(crate) fn channel() -> (Self, Receiver<Request>) {
+        let (tx, rx) = mpsc::channel();
+        let status = Arc::new(Mutex::new(Status::default()));
+        (Self { tx, status }, rx)
+    }
+
     pub fn send(&self, request: Request) {
-        let _ = self.tx.send(request);
+        if matches!(request, Request::WriteSettings { .. }) {
+            // Quit can be requested before the engine even sees the write.
+            let mut status = self.status();
+            if self.tx.send(request).is_ok() {
+                status.queued_writes += 1;
+            }
+        } else {
+            let _ = self.tx.send(request);
+        }
     }
 
     pub fn status(&self) -> MutexGuard<'_, Status> {
@@ -225,7 +264,8 @@ impl EngineHandle {
             .unwrap_or(false)
     }
 
-    /// Stops the engine; returns whether the requested pause was delivered.
+    /// Stops the engine and reports whether the write and any requested
+    /// pause completed.
     pub fn shutdown(&mut self, suspend: bool) -> bool {
         let (done_tx, done_rx) = mpsc::channel();
         self.send(Request::Shutdown {
@@ -252,9 +292,8 @@ pub fn spawn(
     repaint: Repaint,
     on_health: HealthObserver,
 ) -> EngineHandle {
-    let (tx, rx) = mpsc::channel();
-    let status = Arc::new(Mutex::new(Status::default()));
-    let shared = status.clone();
+    let (link, rx) = EngineLink::channel();
+    let shared = link.status.clone();
     let thread = thread::Builder::new()
         .name("engine".into())
         .spawn(move || {
@@ -263,7 +302,7 @@ pub fn spawn(
         })
         .expect("spawn engine thread");
     EngineHandle {
-        link: EngineLink { tx, status },
+        link,
         thread: Some(thread),
     }
 }
@@ -286,12 +325,15 @@ struct Engine {
     changed: bool,
     /// A settings write the device accepted and has not finished yet.
     write: Option<PendingWrite>,
+    /// Writes awaiting a reconnect to that exact serial number.
+    interrupted: HashMap<String, PendingWrite>,
 }
 
 struct PendingWrite {
     settings: Settings,
     next_poll: Instant,
     deadline: Instant,
+    timed_out: bool,
 }
 
 impl Engine {
@@ -320,12 +362,13 @@ impl Engine {
             last_health: Health::Unknown,
             changed: true,
             write: None,
+            interrupted: HashMap::new(),
         }
     }
 
     fn run(&mut self, rx: Receiver<Request>) {
         loop {
-            let wait = if self.write.is_some() {
+            let wait = if self.write.as_ref().is_some_and(|w| !w.timed_out) {
                 WRITE_POLL
             } else {
                 TICK
@@ -340,9 +383,13 @@ impl Engine {
                 .chain(std::iter::from_fn(|| rx.try_recv().ok()))
             {
                 if let Request::Shutdown { suspend, done } = request {
-                    let confirmed = suspend && self.suspend_before_exit();
+                    let confirmed = if suspend || (self.config.timer_paused && self.pro2()) {
+                        self.suspend_before_exit()
+                    } else {
+                        self.wait_for_write()
+                    };
                     self.device = None;
-                    let _ = done.send(confirmed);
+                    let _ = done.send(confirmed && self.interrupted.is_empty());
                     return;
                 }
                 self.handle(request);
@@ -397,6 +444,7 @@ impl Engine {
             s.firmware = None;
             s.settings = None;
             s.data = None;
+            s.paused = false;
             s.writing = Writing::Ready;
         });
     }
@@ -406,11 +454,23 @@ impl Engine {
     fn handle(&mut self, request: Request) {
         match request {
             Request::Configure(config) => {
-                let old = std::mem::replace(&mut self.config, config);
-                if old.serial != self.config.serial {
-                    self.disconnect();
+                if self.config.serial != config.serial {
+                    // Auto keeps the current watchdog first. Only finish and
+                    // detach when actually leaving it for another device.
+                    if let Some(serial) = &config.serial
+                        && self.device.is_some()
+                        && !self
+                            .status
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .serving(serial)
+                    {
+                        self.wait_for_write();
+                        self.disconnect();
+                    }
                     self.next_scan = Instant::now();
                 }
+                let old = std::mem::replace(&mut self.config, config);
                 if old.led_on != self.config.led_on {
                     self.send_quiet(Command::Led(self.config.led_on));
                 }
@@ -418,7 +478,10 @@ impl Engine {
                     let paused = self.config.timer_paused;
                     // Shown once the Pro2 has it. A failed send drops the
                     // link, and the next connect sends it again.
-                    if self.pro2() && self.send_quiet(Command::Pause(paused)) {
+                    if self.pro2()
+                        && (!paused || self.write.is_none())
+                        && self.send_quiet(Command::Pause(paused))
+                    {
                         self.mutate(|s| s.paused = paused);
                         self.journal.info(if paused {
                             tr("Watchdog timer suspended")
@@ -428,8 +491,17 @@ impl Engine {
                     }
                 }
             }
-            Request::Command(command) => self.user_command(command),
-            Request::WriteSettings(settings) => self.write_settings(settings, Instant::now()),
+            Request::Command { serial, command } => {
+                if self.check_target(&serial) {
+                    self.user_command(command);
+                }
+            }
+            Request::WriteSettings { serial, settings } => {
+                if self.check_target(&serial) {
+                    self.write_settings(settings, Instant::now());
+                }
+                self.mutate(|s| s.queued_writes = s.queued_writes.saturating_sub(1));
+            }
             Request::Rescan => self.next_scan = Instant::now(),
             Request::Suspend(done) => {
                 let ok = self.suspend_before_exit();
@@ -437,6 +509,23 @@ impl Engine {
             }
             Request::Shutdown { .. } => unreachable!("handled by run()"),
         }
+    }
+
+    fn check_target(&mut self, serial: &str) -> bool {
+        if self.device.is_none() {
+            self.notice(false, tr("The watchdog is not connected").into());
+            return false;
+        }
+        if !self
+            .status
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .serving(serial)
+        {
+            self.notice(false, tr("The watchdog changed. Command canceled.").into());
+            return false;
+        }
+        true
     }
 
     fn user_command(&mut self, command: Command) {
@@ -447,7 +536,7 @@ impl Engine {
             Command::SelfTest => Some(tr("Self-test requested")),
             _ => None,
         };
-        if self.device.is_none() {
+        if command != Command::Heartbeat && !self.pro2() {
             self.notice(false, tr("The watchdog is not connected").into());
             return;
         }
@@ -469,6 +558,8 @@ impl Engine {
         if !self.pro2() {
             return self.notice(false, tr("The watchdog is not connected").into());
         }
+        // A timeout does not cancel the accepted write. A duplicate could
+        // make the previous settings look like a successful USB read-back.
         if self.write.is_some() {
             return self.notice(
                 false,
@@ -486,8 +577,14 @@ impl Engine {
                     settings,
                     next_poll: now + WRITE_POLL,
                     deadline: now + WRITE_TIMEOUT,
+                    timed_out: false,
                 });
-                self.mutate(|s| s.writing = Writing::Saving);
+                // Applying settings restarts the timer. Until we know the
+                // result a pause sent before this write cannot be trusted.
+                self.mutate(|s| {
+                    s.writing = Writing::Saving;
+                    s.paused = false;
+                });
             }
             Err(e) => {
                 // STALL: byte 15 tells why; no answer at all is a lost device.
@@ -505,23 +602,26 @@ impl Engine {
         }
     }
 
-    /// Follows an accepted write through byte 15 of the data report.
-    fn check_write(&mut self, now: Instant) {
+    fn poll_write(&mut self, now: Instant) {
+        let status = self
+            .device
+            .as_mut()
+            .and_then(|d| d.data(true))
+            .map(|d| d.write);
+        self.observe_write(now, status);
+    }
+
+    /// A timeout ends fast polling, but the firmware can still apply the
+    /// write later. Keep watching byte 15 on subsequent heartbeats.
+    fn observe_write(&mut self, now: Instant, status: Option<WriteStatus>) {
         let Some(write) = &mut self.write else {
             return;
         };
-        if now < write.next_poll {
-            return;
-        }
         write.next_poll = now + WRITE_POLL;
-        let timed_out = now >= write.deadline;
         let wanted = write.settings;
         let Some(device) = &mut self.device else {
-            self.write = None;
-            self.mutate(|s| s.writing = Writing::Ready);
             return;
         };
-        let status = device.data(true).map(|d| d.write);
         let failure = match status {
             Some(WriteStatus::Saved) => None,
             // A USB reset clears byte 15. A report accepted before it is
@@ -533,15 +633,20 @@ impl Engine {
             Some(WriteStatus::Invalid) => Some(tr("The watchdog rejected the settings")),
             Some(WriteStatus::Failed) => Some(tr("The watchdog could not write its flash memory")),
             Some(WriteStatus::Other(_)) => Some(tr("The watchdog reported an unknown result")),
-            _ if timed_out => Some(tr("The watchdog did not confirm the settings")),
-            _ => return,
+            _ => {
+                if now >= write.deadline && !write.timed_out {
+                    write.timed_out = true;
+                    self.mutate(|s| s.writing = Writing::Unconfirmed);
+                    let text = tr("The watchdog did not confirm the settings");
+                    self.journal.warn(text);
+                    self.notice(false, text.into());
+                }
+                return;
+            }
         };
-        self.write = None;
         let stored = self.device.as_mut().and_then(|d| d.settings());
         let saved = failure.is_none();
-        let paused = self.config.timer_paused;
         self.mutate(|s| {
-            s.writing = Writing::Ready;
             match stored {
                 Some(stored) => s.settings = Some(stored),
                 // The device confirmed the write; only the read-back failed.
@@ -560,11 +665,6 @@ impl Engine {
                 self.journal
                     .info(trf("Watchdog settings saved: {}", &[&wanted.text()]));
                 self.notice(true, tr("Settings saved to the watchdog").into());
-                // Applying settings restarts the device timer, which also
-                // ends a suspend.
-                if paused {
-                    self.send_quiet(Command::Pause(true));
-                }
                 self.next_beat = now;
             }
             None => {
@@ -577,6 +677,22 @@ impl Engine {
                 self.notice(false, text.into());
             }
         }
+        // A read-back mismatch also means settings were applied. Restore
+        // the desired pause after any terminal result, even a failed write.
+        // Keep the write live through this send, so a link failure here
+        // is also recovered on the next connection to this watchdog.
+        let paused = self.config.timer_paused;
+        if paused && !self.send_quiet(Command::Pause(true)) {
+            let text = tr("The watchdog timer could not be suspended");
+            self.journal.warn(text);
+            self.notice(false, text.into());
+            return;
+        }
+        self.write = None;
+        self.mutate(|s| {
+            s.writing = Writing::Ready;
+            s.paused = paused;
+        });
     }
 
     fn pro2(&self) -> bool {
@@ -603,9 +719,27 @@ impl Engine {
         }
     }
 
+    /// During shutdown there are no more ticks. Wait up to the original
+    /// deadline and make a final check even for an already late write.
+    fn wait_for_write(&mut self) -> bool {
+        while let Some(write) = &self.write {
+            let deadline = write.deadline;
+            self.poll_write(Instant::now());
+            if self.write.is_none() {
+                return true;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            thread::sleep(WRITE_POLL.min(remaining));
+        }
+        true
+    }
+
     /// Whether the Pro2's timer is suspended now.
     fn suspend_before_exit(&mut self) -> bool {
-        if !self.pro2() {
+        if !self.wait_for_write() || !self.interrupted.is_empty() || !self.pro2() {
             return false;
         }
         if self.status.lock().unwrap_or_else(|e| e.into_inner()).paused {
@@ -626,7 +760,13 @@ impl Engine {
         if now >= self.next_scan {
             self.scan(now);
         }
-        self.check_write(now);
+        if self
+            .write
+            .as_ref()
+            .is_some_and(|w| !w.timed_out && now >= w.next_poll)
+        {
+            self.poll_write(now);
+        }
         if self.device.is_some() && now >= self.next_beat {
             self.next_beat = now + HEARTBEAT_INTERVAL;
             self.heartbeat(now);
@@ -777,11 +917,18 @@ impl Engine {
         ));
         let settings = if pro2 { device.settings() } else { None };
         // Pro2 firmware before 1.8U has no HID writes.
-        let writing = if firmware.has_diagnostics() {
-            Writing::Ready
-        } else {
+        let writing = if !firmware.has_diagnostics() {
             Writing::Unsupported
+        } else {
+            self.write = self.interrupted.remove(&serial);
+            match &self.write {
+                Some(w) if w.timed_out => Writing::Unconfirmed,
+                Some(_) => Writing::Saving,
+                None => Writing::Ready,
+            }
         };
+        let interrupted_write = !self.interrupted.is_empty();
+        let paused = paused && self.write.is_none();
         self.mutate(|s| {
             s.serial = Some(serial);
             s.link = Link::Connected;
@@ -789,6 +936,7 @@ impl Engine {
             s.settings = settings;
             s.paused = paused;
             s.writing = writing;
+            s.interrupted_write = interrupted_write;
         });
         self.device = Some(device);
         self.next_beat = now;
@@ -796,14 +944,31 @@ impl Engine {
         Ok(())
     }
 
-    fn disconnect(&mut self) {
+    fn detach(&mut self) {
         self.device = None;
-        self.write = None;
+        if let Some(write) = self.write.take() {
+            let serial = self.mutate(|s| {
+                s.interrupted_write = true;
+                s.serial.clone().expect("a write has a connected watchdog")
+            });
+            let text = trf(
+                "Watchdog {} disconnected during a write. Its timer may be running.",
+                &[&serial],
+            );
+            self.interrupted.insert(serial, write);
+            self.journal.warn(&text);
+            self.notice(false, text);
+        }
+    }
+
+    fn disconnect(&mut self) {
+        self.detach();
         self.mutate(|s| {
             s.link = Link::Searching;
             s.firmware = None;
             s.settings = None;
             s.data = None;
+            s.paused = false;
             s.writing = Writing::Ready;
         });
     }
@@ -816,8 +981,7 @@ impl Engine {
             .serial
             .clone()
             .unwrap_or_default();
-        self.device = None;
-        self.write = None;
+        self.detach();
         self.problem(
             Link::Failed(error.clone()),
             trf("Lost connection to watchdog {}: {}", &[&serial, &error]),
@@ -856,6 +1020,7 @@ impl Engine {
                 s.settings = Some(settings);
             }
         });
+        self.observe_write(now, data.map(|d| d.write));
     }
 }
 
@@ -1023,11 +1188,40 @@ mod tests {
         let bus = FakeBus::pro2(&["AAA"]);
         let mut e = engine(&bus, config());
         e.tick(Instant::now());
-        e.handle(Request::Command(Command::TestReset));
+        e.handle(Request::Command {
+            serial: "AAA".into(),
+            command: Command::TestReset,
+        });
         assert_eq!(bus.commands().last().unwrap().1, 2);
         assert!(status(&e).notices.iter().any(|n| n.ok));
         assert!(e.suspend_before_exit());
         assert_eq!(bus.commands().last().unwrap().1, 16);
+    }
+
+    #[test]
+    fn queued_actions_cannot_move_to_another_pro2() {
+        let bus = FakeBus::pro2(&["AAA", "BBB"]);
+        let mut e = engine(&bus, config());
+        let t = Instant::now();
+        e.tick(t);
+        let serial = status(&e).serial.unwrap();
+        let reset = Request::Command {
+            serial: serial.clone(),
+            command: Command::TestReset,
+        };
+        let save = Request::WriteSettings {
+            serial,
+            settings: Settings::default(),
+        };
+        bus.state().plugged = vec!["BBB".into()];
+        e.tick(t + SCAN_CONNECTED);
+        assert!(status(&e).serving("BBB"));
+        let commands = bus.commands();
+        e.handle(reset);
+        e.handle(save);
+        assert_eq!(bus.commands(), commands);
+        assert!(e.write.is_none());
+        assert_eq!(status(&e).notices.iter().filter(|n| !n.ok).count(), 2);
     }
 
     #[test]
@@ -1119,12 +1313,15 @@ mod tests {
         let before = bus.commands().len();
         e.write_settings(wanted, t0);
         assert_eq!(status(&e).writing, Writing::Saving);
+        assert!(!status(&e).paused);
+        assert_eq!(status(&e).timer_left_running(), Some(0));
         // A second write while the first is pending is refused here.
         e.write_settings(Settings::default(), t0);
         assert!(status(&e).notices.iter().any(|n| !n.ok));
         settle(&mut e, t0);
         let st = status(&e);
         assert_eq!(st.writing, Writing::Ready);
+        assert!(st.paused);
         assert_eq!(st.settings, Some(wanted));
         assert!(st.notices.iter().any(|n| n.ok));
         assert_eq!(bus.state().settings[..11], *b"32532100346");
@@ -1132,6 +1329,229 @@ mod tests {
         // The device restarted its timer; the suspend is sent again.
         let codes: Vec<u8> = bus.commands()[before..].iter().map(|c| c.1).collect();
         assert_eq!(codes.first(), Some(&16));
+    }
+
+    fn pending_write(bus: &FakeBus) -> (Engine, Instant) {
+        let mut e = engine(
+            bus,
+            EngineConfig {
+                timer_paused: true,
+                ..config()
+            },
+        );
+        let t = Instant::now();
+        e.tick(t);
+        e.write_settings(
+            Settings {
+                reboot_min: 1,
+                ..Settings::default()
+            },
+            t,
+        );
+        (e, t)
+    }
+
+    #[test]
+    fn quit_checks_include_a_write_still_in_the_queue() {
+        for paused in [true, false] {
+            let bus = FakeBus::pro2(&["AAA"]);
+            bus.state().settings[0] = b'0';
+            let mut e = engine(
+                &bus,
+                EngineConfig {
+                    timer_paused: paused,
+                    ..config()
+                },
+            );
+            let (link, rx) = EngineLink::channel();
+            e.status = link.status.clone();
+            e.tick(Instant::now());
+            assert_eq!(link.status().timer_left_running(), None);
+            link.send(Request::WriteSettings {
+                serial: "AAA".into(),
+                settings: Settings::default(),
+            });
+            // Simulate Ctrl+Q before the engine runs the queued request.
+            assert_eq!(link.status().timer_left_running(), Some(0));
+            e.handle(rx.recv().unwrap());
+            assert_eq!(link.status().queued_writes, 0);
+            assert_eq!(link.status().timer_left_running(), Some(0));
+            assert!(e.wait_for_write());
+            assert_eq!(link.status().timer_left_running(), (!paused).then_some(5));
+        }
+    }
+
+    #[test]
+    fn selecting_the_current_serial_during_a_write_keeps_the_pause() {
+        let bus = FakeBus::pro2(&["AAA"]);
+        let (mut e, t) = pending_write(&bus);
+        let before = bus.commands().len();
+        for serial in [Some("AAA".to_string()), None] {
+            e.handle(Request::Configure(EngineConfig {
+                serial,
+                ..e.config.clone()
+            }));
+        }
+        assert_eq!(bus.commands().len(), before);
+        assert_eq!(status(&e).writing, Writing::Saving);
+        settle(&mut e, t);
+        assert_eq!(bus.state().settings[0], b'1');
+        assert_eq!(bus.commands()[before].1, Command::Pause(true).code());
+        assert!(status(&e).paused);
+    }
+
+    #[test]
+    fn switching_away_completes_the_write_on_the_original_watchdog() {
+        let bus = FakeBus::pro2(&["AAA", "BBB"]);
+        let (mut e, _) = pending_write(&bus);
+        e.handle(Request::Configure(EngineConfig {
+            serial: Some("BBB".into()),
+            ..config()
+        }));
+        assert_eq!(bus.state().settings[0], b'1');
+        assert_eq!(bus.commands().last(), Some(&("AAA".into(), 16)));
+        e.tick(Instant::now());
+        assert!(status(&e).serving("BBB"));
+        assert!(!status(&e).paused);
+        assert!(!status(&e).interrupted_write);
+    }
+
+    #[test]
+    fn reconnect_resumes_the_pending_write_before_claiming_a_pause() {
+        let bus = FakeBus::pro2(&["AAA"]);
+        let (mut e, t) = pending_write(&bus);
+        e.lost("USB reset".into());
+        assert_eq!(status(&e).timer_left_running(), Some(0));
+        assert!(status(&e).interrupted_write);
+        e.next_scan = t;
+        e.tick(t);
+        assert!(status(&e).serving("AAA"));
+        assert!(!status(&e).interrupted_write);
+        assert_eq!(status(&e).writing, Writing::Saving);
+        assert!(!status(&e).paused);
+        let before = bus.commands().len();
+        settle(&mut e, t);
+        assert_eq!(bus.commands()[before].1, Command::Pause(true).code());
+        assert_eq!(bus.state().settings[0], b'1');
+        assert_eq!(status(&e).timer_left_running(), None);
+        assert!(status(&e).paused);
+    }
+
+    #[test]
+    fn a_different_watchdog_cannot_confirm_an_interrupted_write() {
+        let bus = FakeBus::pro2(&["AAA"]);
+        let (mut e, t) = pending_write(&bus);
+        bus.state().plugged = vec!["BBB".into()];
+        e.tick(t + SCAN_CONNECTED);
+        let st = status(&e);
+        assert!(st.serving("BBB"));
+        assert!(st.paused);
+        assert!(st.interrupted_write);
+        assert_eq!(st.timer_left_running(), Some(0));
+        assert!(!e.suspend_before_exit());
+        assert!(st.notices.iter().any(|n| !n.ok && n.text.contains("AAA")));
+    }
+
+    #[test]
+    fn shutdown_waits_for_the_write_and_restores_the_pause() {
+        let bus = FakeBus::pro2(&["AAA"]);
+        let (mut e, _) = pending_write(&bus);
+        let (tx, rx) = mpsc::channel();
+        let (done, result) = mpsc::channel();
+        // Even a regular exit must finish restoring the configured pause.
+        tx.send(Request::Shutdown {
+            suspend: false,
+            done,
+        })
+        .unwrap();
+        e.run(rx);
+        assert!(result.recv().unwrap());
+        assert_eq!(bus.state().settings[0], b'1');
+        assert_eq!(
+            bus.commands().last().unwrap().1,
+            Command::Pause(true).code()
+        );
+        assert!(status(&e).paused);
+    }
+
+    #[test]
+    fn a_late_save_still_restores_the_pause() {
+        let bus = FakeBus::pro2(&["AAA"]);
+        let (mut e, t) = pending_write(&bus);
+        let before = bus.commands().len();
+        // The first poll at the deadline still says Pending.
+        e.tick(t + WRITE_TIMEOUT);
+        let st = status(&e);
+        assert_eq!(st.writing, Writing::Unconfirmed);
+        assert!(!st.paused);
+        assert_eq!(st.timer_left_running(), Some(0));
+        // The next heartbeat returns Saved.
+        e.tick(t + HEARTBEAT_INTERVAL);
+        let st = status(&e);
+        assert_eq!(st.writing, Writing::Ready);
+        assert!(st.paused);
+        assert_eq!(st.settings.unwrap().reboot_min, 1);
+        assert_eq!(st.timer_left_running(), None);
+        let codes: Vec<_> = bus.commands()[before..].iter().map(|c| c.1).collect();
+        assert_eq!(codes, [1, 16]);
+    }
+
+    #[test]
+    fn a_retry_after_timeout_cannot_replace_the_unconfirmed_write() {
+        let bus = FakeBus::pro2(&["AAA"]);
+        let (mut e, t) = pending_write(&bus);
+        let wanted = e.write.as_ref().unwrap().settings;
+        e.tick(t + WRITE_TIMEOUT);
+        // The firmware finishes between two polls, before a second click.
+        e.device.as_mut().unwrap().data(true);
+        e.write_settings(wanted, t + WRITE_TIMEOUT + WRITE_POLL);
+        assert_eq!(status(&e).writing, Writing::Unconfirmed);
+        assert_eq!(bus.state().write_status, 2);
+        bus.state().usb_reset(false);
+        e.tick(t + HEARTBEAT_INTERVAL);
+        assert!(status(&e).paused);
+        assert_eq!(
+            bus.commands().last().unwrap().1,
+            Command::Pause(true).code()
+        );
+    }
+
+    #[test]
+    fn suspend_refuses_to_confirm_an_unfinished_write() {
+        let bus = FakeBus::pro2(&["AAA"]);
+        let (mut e, _) = pending_write(&bus);
+        e.write.as_mut().unwrap().deadline = Instant::now();
+        assert!(!e.suspend_before_exit());
+        assert!(!status(&e).paused);
+        assert!(e.suspend_before_exit());
+        assert_eq!(bus.commands().last().unwrap().1, 16);
+    }
+
+    #[test]
+    fn pause_failure_after_a_save_is_reported() {
+        let bus = FakeBus::pro2(&["AAA"]);
+        let (mut e, t) = pending_write(&bus);
+        bus.state().plugged.clear();
+        e.observe_write(t, Some(WriteStatus::Saved));
+        let st = status(&e);
+        assert!(!st.paused);
+        assert!(matches!(st.link, Link::Failed(_)));
+        assert_eq!(st.timer_left_running(), Some(0));
+        assert!(st.notices.last().is_some_and(|n| !n.ok));
+        assert!(!e.suspend_before_exit());
+    }
+
+    #[test]
+    fn an_unsuccessful_write_still_restores_the_pause() {
+        let bus = FakeBus::pro2(&["AAA"]);
+        let (mut e, t) = pending_write(&bus);
+        bus.state().busy = true;
+        settle(&mut e, t);
+        let st = status(&e);
+        assert!(st.paused);
+        assert_eq!(st.settings.unwrap().reboot_min, 5);
+        assert!(st.notices.last().is_some_and(|n| !n.ok));
+        assert_eq!(bus.commands().last().unwrap().1, 16);
     }
 
     #[test]
@@ -1222,7 +1642,10 @@ mod tests {
         let bus = FakeBus::pro2(&[]);
         let mut e = engine(&bus, config());
         e.tick(Instant::now());
-        e.handle(Request::Command(Command::TestPowerCycle));
+        e.handle(Request::Command {
+            serial: "AAA".into(),
+            command: Command::TestPowerCycle,
+        });
         let st = status(&e);
         assert_eq!(st.link, Link::NoDevice);
         assert!(st.notices.iter().any(|n| !n.ok));

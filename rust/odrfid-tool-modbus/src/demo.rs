@@ -104,6 +104,9 @@ pub struct FakeReader {
     pub lose_requests: u32,
     /// The next answers lost on the line (the requests did run).
     pub lose_answers: u32,
+    /// Limit answer loss to one function (0 for any) and starting register.
+    #[cfg(test)]
+    pub lose_answers_for: Option<(u8, u16)>,
     /// "Apply the bus settings" does nothing.
     pub ignore_apply: bool,
     /// After "apply" the reader goes silent (a line that cannot carry the
@@ -149,6 +152,8 @@ impl FakeReader {
             off: false,
             lose_requests: 0,
             lose_answers: 0,
+            #[cfg(test)]
+            lose_answers_for: None,
             ignore_apply: false,
             mute_after_apply: false,
             requests: Vec::new(),
@@ -848,7 +853,16 @@ impl Port for FakePort {
             };
             reader.off = reader.mute_after_apply;
         }
-        if reader.lose_answers > 0 {
+        let lose = reader.lose_answers > 0;
+        #[cfg(test)]
+        let lose = lose
+            && reader.lose_answers_for.is_none_or(|(function, register)| {
+                reader
+                    .requests
+                    .last()
+                    .is_some_and(|&(fc, reg)| register == reg && (function == 0 || function == fc))
+            });
+        if lose {
             reader.lose_answers -= 1;
             return Ok(Vec::new());
         }

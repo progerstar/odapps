@@ -390,6 +390,13 @@ fn russian(en: &str) -> Option<&'static str> {
 
         // The frame log
         "Show polling" => "Показывать опрос",
+        "Full frames may contain keys, passwords and card data. Masked logs hide frame payloads." => {
+            "В полных кадрах могут быть ключи, пароли и данные карт. Маскировка скрывает содержимое кадров."
+        }
+        "Copy masked" => "Копировать с маскировкой",
+        "Copy full log" => "Копировать всё",
+        "Save masked" => "Сохранить с маскировкой",
+        "Save full log" => "Сохранить всё",
         "Resume" => "Продолжить",
         "Pause" => "Пауза",
         "Save…" => "Сохранить…",
@@ -401,6 +408,7 @@ fn russian(en: &str) -> Option<&'static str> {
         "Cannot write {}: {}" => "Ошибка записи в {}: {}",
 
         // Application
+        "Demo settings are temporary." => "Настройки деморежима не сохраняются.",
         "Language" => "Язык",
         "System" => "Системный",
         "Theme" => "Тема",
@@ -433,6 +441,9 @@ fn russian(en: &str) -> Option<&'static str> {
         "The beeper did not start" => "Зуммер не запустился",
         "The events were not acknowledged" => "События не подтверждены",
         "Autoscan did not change" => "Автосканирование не переключилось",
+        "The reader did not confirm the autoscan change" => {
+            "Считыватель не подтвердил переключение автосканирования"
+        }
         "firmware 3.x: use ODRFIDConfigM" => "прошивка 3.x: настройте в ODRFIDConfigM",
         "a Modbus device that is not an ODRFID-485" => "устройство Modbus, но не ODRFID-485",
         "This reader cannot be used" => "С этим считывателем работать нельзя",
@@ -442,6 +453,9 @@ fn russian(en: &str) -> Option<&'static str> {
         "The reader restarted unexpectedly" => "Считыватель неожиданно перезапустился",
         "The reader restarted unexpectedly: {}" => "Считыватель неожиданно перезапустился: {}",
         "The settings have not been read yet" => "Настройки ещё не прочитаны",
+        "The reader changed or restarted. Settings write cancelled." => {
+            "Считыватель сменился или перезапустился. Запись настроек отменена."
+        }
         "Settings not written" => "Настройки не записаны",
         "Bus settings not written" => "Настройки шины не записаны",
         "The reader could not write its EEPROM: the settings work until it restarts" => {

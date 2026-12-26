@@ -9,9 +9,11 @@ use eframe::egui::{
     Sense, Stroke, StrokeKind, Ui, UiBuilder, Vec2, ViewportCommand,
 };
 
-use crate::config::{self, Config, Language, Paths, Theme};
+use crate::Session;
+use crate::config::{self, Config, Language, Theme};
 use crate::engine::{
-    Busy, CmdOutcome, EngineHandle, Link, Notice, Repaint, Request, Status, Target,
+    Busy, Changes, CmdOutcome, EngineHandle, Link, Notice, ReaderSession, Repaint, Request, Status,
+    Target,
 };
 use crate::glyph;
 use crate::i18n::{self, tr, trf};
@@ -23,7 +25,7 @@ use crate::reader::{
 };
 use crate::style::{self, Kind, Tone, heading, pal, row, row_tip, strong, toggle, tool};
 use crate::sysint;
-use crate::traffic::{self, Dir, Entry, Traffic};
+use crate::traffic::{self, Dir, Entry, Export, Traffic};
 
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const STRIP_HEIGHT: f32 = 104.0;
@@ -101,9 +103,15 @@ enum Confirm {
     Bootloader,
 }
 
+#[derive(Clone, Copy)]
+enum LogAction {
+    Copy,
+    Save,
+}
+
 /// Edited reader settings next to what the reader holds.
 struct Draft {
-    serial: u64,
+    reader: ReaderSession,
     base: Settings,
     edit: Settings,
     key: String,
@@ -112,15 +120,36 @@ struct Draft {
 }
 
 impl Draft {
-    fn new(serial: u64, base: Settings) -> Self {
+    fn new(reader: ReaderSession, base: Settings) -> Self {
         Self {
-            serial,
+            reader,
             base,
             edit: base,
             key: hex_compact(&base.key),
             ul_password: hex_compact(&base.ul_password),
             aes_key: hex_compact(&base.aes_key),
         }
+    }
+
+    /// Keep a draft through a failed read, but never carry it to another
+    /// reader or boot. The form stays unavailable until RAM is known again.
+    fn sync(previous: Option<Self>, st: &Status) -> Option<Self> {
+        let (Some(reader), Some(mut device)) = (st.reader_session(), st.settings) else {
+            return previous.filter(|d| {
+                st.identity.is_some_and(|id| id.serial == d.reader.serial)
+                    && st
+                        .live
+                        .as_ref()
+                        .is_none_or(|live| live.boot_count == d.reader.boot_count)
+            });
+        };
+        // The form shows the saved value while autoscan is switched temporarily.
+        device.scan = st.scan_saved.unwrap_or(device.scan);
+        Some(match previous {
+            Some(d) if d.reader == reader && d.base == device => d,
+            Some(d) if d.reader == reader && d.dirty() => Self { base: device, ..d },
+            _ => Self::new(reader, device),
+        })
     }
 
     fn keys_valid(&self) -> bool {
@@ -131,23 +160,11 @@ impl Draft {
         self.edit != self.base || !self.keys_valid()
     }
 
-    /// Unsaved changes on one settings page.
-    fn page_dirty(&self, page: Page) -> bool {
-        let (e, b) = (&self.edit, &self.base);
-        match page {
-            Page::Scanning => {
-                (e.scan, e.interval_ms, e.gain_db, e.auto_led, e.auto_beep)
-                    != (b.scan, b.interval_ms, b.gain_db, b.auto_led, b.auto_beep)
-                    || (e.autoread_first, e.autoread_count) != (b.autoread_first, b.autoread_count)
-            }
-            Page::Keys => {
-                (e.key_b, e.key, e.ul_password, e.aes_key)
-                    != (b.key_b, b.key, b.ul_password, b.aes_key)
-                    || !self.keys_valid()
-            }
-            Page::Bus => e.bus != b.bus,
-            _ => false,
-        }
+    /// Local edits and changes already in RAM that still need a save.
+    fn unsaved(&self, mut pending: Changes) -> Changes {
+        pending.include(&self.base, &self.edit);
+        pending.keys |= !self.keys_valid();
+        pending
     }
 
     /// Copies the typed keys into `edit` where they are complete.
@@ -163,11 +180,22 @@ impl Draft {
     }
 
     fn reset_to(&mut self, s: Settings) {
-        *self = Self::new(self.serial, self.base);
+        *self = Self::new(self.reader, self.base);
         self.edit = s;
         self.key = hex_compact(&s.key);
         self.ul_password = hex_compact(&s.ul_password);
         self.aes_key = hex_compact(&s.aes_key);
+    }
+}
+
+impl Changes {
+    fn on_page(self, page: Page) -> bool {
+        match page {
+            Page::Scanning => self.scanning,
+            Page::Keys => self.keys,
+            Page::Bus => self.bus,
+            _ => false,
+        }
     }
 }
 
@@ -193,12 +221,13 @@ impl Default for CmdForm {
 pub struct App {
     config: Config,
     applied: Config,
-    paths: Paths,
+    session: Session,
     engine: EngineHandle,
     traffic: Traffic,
     repaint: Repaint,
     page: Page,
     confirm: Option<Confirm>,
+    log_action: Option<LogAction>,
     flash: Option<(Instant, Notice)>,
     draft: Option<Draft>,
     /// The connection the form was last updated from.
@@ -208,10 +237,6 @@ pub struct App {
     /// `--dfu`: enter the bootloader once connected, then quit.
     dfu: DfuStep,
     theme: Option<Theme>,
-    /// Debug builds: `ODRFID_DEMO_SCRIPT=commands|edit` puts the window into
-    /// a state for documentation screenshots.
-    #[cfg(debug_assertions)]
-    demo_script: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -226,7 +251,7 @@ impl App {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         config: Config,
-        paths: Paths,
+        session: Session,
         engine: EngineHandle,
         traffic: Traffic,
         repaint: Repaint,
@@ -239,12 +264,13 @@ impl App {
         let mut app = Self {
             applied: config.clone(),
             config,
-            paths,
+            session,
             engine,
             traffic,
             repaint,
             page: Page::Connection,
             confirm: None,
+            log_action: None,
             flash: None,
             draft: None,
             synced: None,
@@ -252,8 +278,6 @@ impl App {
             beeps: 2,
             dfu: if dfu { DfuStep::Waiting } else { DfuStep::Off },
             theme: None,
-            #[cfg(debug_assertions)]
-            demo_script: std::env::var("ODRFID_DEMO_SCRIPT").ok(),
         };
         if connect && app.config.port.is_some() {
             app.connect();
@@ -271,10 +295,6 @@ impl App {
                 Ok("app") => Page::App,
                 _ => Page::Connection,
             };
-            if let Ok("reset") = std::env::var("ODRFID_CONFIRM").as_deref() {
-                // Asked once the reader is connected: the question needs one.
-                app.demo_script = Some("reset".into());
-            }
         }
         app
     }
@@ -307,8 +327,10 @@ impl App {
         if self.config == self.applied {
             return;
         }
-        if let Err(e) = config::save(&self.paths.config_file, &self.config) {
-            log::warn!("{}: {e}", self.paths.config_file.display());
+        if let Some(file) = self.session.config_file()
+            && let Err(e) = config::save(file, &self.config)
+        {
+            log::warn!("{}: {e}", file.display());
         }
         if self.config.language != self.applied.language {
             i18n::set_language(self.config.language);
@@ -332,31 +354,17 @@ impl App {
         follow(&mut self.config, t);
     }
 
-    /// Keeps the settings draft next to what the reader holds. Edits survive
-    /// a re-read and a short loss of the link to the same reader.
-    fn sync_draft(&mut self, st: &Status) {
-        let (Some(mut device), Some(serial)) = (st.settings, st.identity.map(|i| i.serial)) else {
-            self.draft = None;
-            return;
-        };
-        // Autoscan switched until restart is not a change to save: the
-        // draft holds the saved value, and saving keeps it.
-        device.scan = st.scan_saved.unwrap_or(device.scan);
-        self.draft = Some(match self.draft.take() {
-            Some(d) if d.serial == serial && d.base == device => d,
-            Some(d) if d.serial == serial && d.dirty() => Draft { base: device, ..d },
-            _ => Draft::new(serial, device),
-        });
-    }
-
     #[cfg(debug_assertions)]
     fn run_demo_script(&mut self, st: &Status) {
-        if !st.connected() || st.live.is_none() {
+        let Some(reader) = st.reader_session().filter(|_| st.connected()) else {
             return;
-        }
-        match self.demo_script.take().as_deref() {
+        };
+        let Session::Demo { script } = &mut self.session else {
+            return;
+        };
+        match script.take().as_deref() {
             Some("commands") => {
-                self.engine.send(Request::SetScan(false));
+                self.engine.send(Request::SetScan(reader, false));
                 self.engine.send(Request::Command(CmdRequest {
                     op: 0x01,
                     p0: 0,
@@ -385,7 +393,7 @@ impl App {
                     d.edit.bus.address = 10;
                     d.edit.bus.baud = 57_600;
                 }
-                None => self.demo_script = Some("edit".into()),
+                None => *script = Some("edit".into()),
             },
             _ => {}
         }
@@ -433,6 +441,7 @@ impl eframe::App for App {
         }
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
             self.confirm = None;
+            self.log_action = None;
         }
         if ctx.input(|i| i.viewport().close_requested()) {
             self.remember_window(ctx);
@@ -480,7 +489,7 @@ impl eframe::App for App {
         debug_screenshot(ui.ctx());
         let st = self.engine.status().clone();
         self.follow_target(&st);
-        self.sync_draft(&st);
+        self.draft = Draft::sync(self.draft.take(), &st);
         #[cfg(debug_assertions)]
         self.run_demo_script(&st);
         let p = pal(ui);
@@ -509,7 +518,7 @@ impl eframe::App for App {
         ui.painter().rect_filled(body, 0.0, p.panel);
         ui.painter()
             .vline(body.left(), body.y_range(), Stroke::new(1.0, p.line));
-        let save_bar = self.page.settings() && st.connected() && self.draft.is_some();
+        let save_bar = self.page.settings() && st.connected() && st.reader_session().is_some();
         let (content, bar) = if save_bar {
             let split = body.bottom() - SAVE_BAR_HEIGHT;
             (
@@ -1193,6 +1202,11 @@ fn address_value(ui: &mut Ui, address: &mut u8) -> egui::Response {
 impl App {
     fn navigation(&mut self, ui: &mut Ui, st: &Status) {
         let p = pal(ui);
+        let unsaved = self
+            .draft
+            .as_ref()
+            .map(|d| d.unsaved(st.pending_save))
+            .unwrap_or_default();
         ui.spacing_mut().item_spacing.y = 2.0;
         for (heading, pages) in Page::GROUPS {
             if !heading.is_empty() {
@@ -1207,7 +1221,7 @@ impl App {
                 ui.add_space(2.0);
             }
             for &page in pages {
-                let marker = self.draft.as_ref().is_some_and(|d| d.page_dirty(page));
+                let marker = unsaved.on_page(page);
                 let dim = page.needs_reader() && !st.connected();
                 let r = nav_item(
                     ui,
@@ -1224,6 +1238,7 @@ impl App {
                 };
                 if r.clicked() {
                     self.page = page;
+                    self.log_action = None;
                 }
             }
         }
@@ -1257,29 +1272,33 @@ impl App {
     }
 
     fn settings_page(&mut self, ui: &mut Ui, st: &Status) {
-        let Some(mut d) = self.draft.take() else {
+        let Some(d) = self
+            .draft
+            .as_mut()
+            .filter(|d| Some(d.reader) == st.reader_session())
+        else {
+            style::sub(ui, tr("The settings have not been read yet"));
             return;
         };
         let saving = st.busy == Some(Busy::Saving);
         let back = ui
             .add_enabled_ui(!saving, |ui| match self.page {
-                Page::Scanning => scanning_form(ui, &mut d, st.scan_saved),
+                Page::Scanning => scanning_form(ui, d, st.scan_saved),
                 Page::Keys => {
-                    keys_form(ui, &mut d);
+                    keys_form(ui, d);
                     false
                 }
                 Page::Bus => {
-                    bus_form(ui, &mut d);
+                    bus_form(ui, d);
                     false
                 }
                 _ => false,
             })
             .inner;
         if let (true, Some(saved)) = (back, st.scan_saved) {
-            self.engine.send(Request::SetScan(saved));
+            self.engine.send(Request::SetScan(d.reader, saved));
         }
         d.sync_keys();
-        self.draft = Some(d);
     }
 
     /// Save and undo for all three settings pages.
@@ -1290,8 +1309,8 @@ impl App {
         let p = pal(ui);
         let saving = st.busy == Some(Busy::Saving);
         let problems = d.edit.problems();
-        let dirty = d.dirty();
-        let ok = !saving && dirty && d.keys_valid() && problems.is_empty();
+        let unsaved = d.unsaved(st.pending_save);
+        let ok = !saving && unsaved.any() && d.keys_valid() && problems.is_empty();
         if ui
             .add_enabled_ui(ok, |ui| {
                 style::button(
@@ -1306,10 +1325,10 @@ impl App {
             ))
             .clicked()
         {
-            self.engine.send(Request::WriteSettings(d.edit));
+            self.engine.send(Request::WriteSettings(d.reader, d.edit));
         }
         if ui
-            .add_enabled_ui(dirty && !saving, |ui| {
+            .add_enabled_ui(d.dirty() && !saving, |ui| {
                 style::button(ui, Kind::Plain, tr("Undo"))
             })
             .inner
@@ -1324,10 +1343,10 @@ impl App {
             (tr("A key is incomplete").to_string(), p.alert)
         } else if let Some(problem) = problems.first() {
             (problem.to_string(), p.alert)
-        } else if dirty {
+        } else if unsaved.any() {
             let pages: Vec<&str> = [Page::Scanning, Page::Keys, Page::Bus]
                 .into_iter()
-                .filter(|&pg| d.page_dirty(pg))
+                .filter(|&pg| unsaved.on_page(pg))
                 .map(|pg| pg.title())
                 .collect();
             (trf("Not saved yet: {}", &[&pages.join(", ")]), p.caution)
@@ -1990,8 +2009,10 @@ impl App {
         if st.scan_on() && !op.with_scan {
             style::note(ui, Tone::Caution, glyph::INFO, |ui| {
                 ui.label(tr("Autoscan is on: the reader rejects card operations."));
-                if style::button(ui, Kind::Plain, tr("Turn autoscan off until restart")).clicked() {
-                    self.engine.send(Request::SetScan(false));
+                if style::button(ui, Kind::Plain, tr("Turn autoscan off until restart")).clicked()
+                    && let Some(reader) = st.reader_session()
+                {
+                    self.engine.send(Request::SetScan(reader, false));
                 }
             });
             ui.add_space(4.0);
@@ -2165,7 +2186,6 @@ fn command_result(ui: &mut Ui, outcome: &CmdOutcome) {
 impl App {
     fn log_page(&mut self, ui: &mut Ui) {
         let p = pal(ui);
-        let entries = self.traffic.snapshot(self.config.log_polls);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             toggle(ui, &mut self.config.log_polls);
@@ -2173,14 +2193,14 @@ impl App {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 if tool(ui, glyph::EXPORT, tr("Save…"), false, None).clicked() {
-                    self.save_log(&entries);
+                    self.log_action = Some(LogAction::Save);
                 }
                 if tool(ui, glyph::COPY, tr("Copy"), false, None).clicked() {
-                    ui.ctx().copy_text(traffic::export(&entries));
-                    self.flash(true, tr("The log is copied to the clipboard"));
+                    self.log_action = Some(LogAction::Copy);
                 }
                 if tool(ui, glyph::TRASH, tr("Clear"), false, Some(Tone::Alert)).clicked() {
                     self.traffic.clear();
+                    self.log_action = None;
                 }
                 let paused = self.traffic.paused();
                 let tip = if paused { tr("Resume") } else { tr("Pause") };
@@ -2189,6 +2209,10 @@ impl App {
                 }
             });
         });
+        let entries = self.traffic.snapshot(self.config.log_polls);
+        if let Some(action) = self.log_action {
+            self.export_prompt(ui, action, &entries);
+        }
         ui.add_space(6.0);
         let font = FontId::monospace(11.5);
         let row_height = ui.ctx().fonts_mut(|f| f.row_height(&font));
@@ -2216,9 +2240,45 @@ impl App {
             });
     }
 
-    fn save_log(&mut self, entries: &[Entry]) {
+    fn export_prompt(&mut self, ui: &mut Ui, action: LogAction, entries: &[Entry]) {
+        let (masked, full) = match action {
+            LogAction::Copy => (tr("Copy masked"), tr("Copy full log")),
+            LogAction::Save => (tr("Save masked"), tr("Save full log")),
+        };
+        let mut mode = None;
+        style::note(ui, Tone::Caution, glyph::WARNING, |ui| {
+            ui.label(tr("Full frames may contain keys, passwords and card data. Masked logs hide frame payloads."));
+            ui.horizontal_wrapped(|ui| {
+                if style::button(ui, Kind::Primary, masked).clicked() {
+                    mode = Some(Export::Masked);
+                }
+                if style::button(ui, Kind::Danger, full).clicked() {
+                    mode = Some(Export::Full);
+                }
+                if style::button(ui, Kind::Plain, tr("Cancel")).clicked() {
+                    self.log_action = None;
+                }
+            });
+        });
+        if let Some(mode) = mode {
+            self.log_action = None;
+            match action {
+                LogAction::Copy => {
+                    ui.ctx().copy_text(traffic::export(entries, mode));
+                    self.flash(true, tr("The log is copied to the clipboard"));
+                }
+                LogAction::Save => self.save_log(entries, mode),
+            }
+        }
+    }
+
+    fn save_log(&mut self, entries: &[Entry], mode: Export) {
+        let kind = match mode {
+            Export::Masked => "masked",
+            Export::Full => "full",
+        };
         let name = format!(
-            "odrfid-frames-{}.tsv",
+            "odrfid-frames-{kind}-{}.tsv",
             chrono::Local::now().format("%Y%m%d-%H%M%S")
         );
         let Some(path) = rfd::FileDialog::new()
@@ -2229,7 +2289,7 @@ impl App {
         else {
             return;
         };
-        match std::fs::write(&path, traffic::export(entries)) {
+        match std::fs::write(&path, traffic::export(entries, mode)) {
             Ok(()) => self.flash(true, trf("Saved to {}", &[&path.display()])),
             Err(e) => self.flash(false, trf("Cannot write {}: {}", &[&path.display(), &e])),
         }
@@ -2320,16 +2380,71 @@ impl App {
             tr("Uses egui, serialport, the Inter font and Phosphor icons."),
         );
         ui.add_space(4.0);
-        style::sub(
-            ui,
-            trf("Settings file: {}", &[&self.paths.config_file.display()]),
-        );
+        if let Some(file) = self.session.config_file() {
+            style::sub(ui, trf("Settings file: {}", &[&file.display()]));
+        } else {
+            style::sub(ui, tr("Demo settings are temporary."));
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_draft_survives_a_failed_reload_only_for_the_same_reader_and_boot() {
+        let reader = crate::demo::FakeReader::new(1, 123);
+        let settings = Settings::parse(&reader.settings).unwrap();
+        let mut st = Status {
+            identity: crate::reader::Identity::parse(&[crate::reader::MODEL_ID, 0x0401, 0, 0, 123]),
+            live: crate::reader::Live::parse(&[0; 24]),
+            settings: Some(settings),
+            ..Status::default()
+        };
+        let mut draft = Draft::sync(None, &st).unwrap();
+        draft.edit.gain_db = 48;
+        st.settings = None;
+        let pending = Draft::sync(Some(draft), &st);
+        assert!(st.reader_session().is_none());
+        st.settings = Some(settings);
+        let restored = Draft::sync(pending, &st).unwrap();
+        assert_eq!(restored.edit.gain_db, 48);
+        assert!(restored.dirty());
+        st.live.as_mut().unwrap().boot_count += 1;
+        let mut fresh = Draft::sync(Some(restored), &st).unwrap();
+        assert_eq!(fresh.edit, settings);
+        fresh.edit.gain_db = 48;
+        st.identity.as_mut().unwrap().serial += 1;
+        st.settings = None;
+        assert!(Draft::sync(Some(fresh), &st).is_none());
+    }
+
+    #[test]
+    fn pending_eeprom_save_keeps_the_marker_when_ram_matches_the_draft() {
+        let reader = crate::demo::FakeReader::new(1, 123);
+        let saved = Settings::parse(&reader.settings).unwrap();
+        let mut ram = saved;
+        ram.gain_db = 48;
+        let mut pending = Changes::default();
+        pending.include(&saved, &ram);
+        let session = ReaderSession {
+            serial: reader.serial,
+            boot_count: reader.boot_count,
+        };
+        let mut d = Draft::new(session, ram);
+        assert!(!d.dirty());
+        assert!(d.unsaved(pending).any());
+        assert!(d.unsaved(pending).on_page(Page::Scanning));
+        assert!(!d.unsaved(pending).on_page(Page::Keys));
+
+        d.edit.bus.address = 2;
+        assert!(d.unsaved(pending).on_page(Page::Bus));
+        d.reset_to(ram);
+        assert!(!d.unsaved(pending).on_page(Page::Bus));
+        assert!(d.unsaved(pending).on_page(Page::Scanning));
+        assert!(!d.unsaved(Changes::default()).any());
+    }
 
     #[test]
     fn a_found_address_ends_the_scan() {

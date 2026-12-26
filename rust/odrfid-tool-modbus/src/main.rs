@@ -16,7 +16,7 @@ mod style;
 mod sysint;
 mod traffic;
 
-use config::{Language, Paths};
+use config::{Config, Language, Paths};
 use engine::Repaint;
 use modbus::{Line, Parity, StopBits};
 use traffic::Traffic;
@@ -147,9 +147,60 @@ fn parse_args() -> Args {
     args
 }
 
+/// A demo has no persistent settings. Only an emulated session can carry a script.
+enum Session {
+    Hardware(Paths),
+    #[cfg(debug_assertions)]
+    Demo {
+        script: Option<String>,
+    },
+}
+
+impl Session {
+    fn config_file(&self) -> Option<&std::path::Path> {
+        match self {
+            Self::Hardware(paths) => Some(&paths.config_file),
+            #[cfg(debug_assertions)]
+            Self::Demo { .. } => None,
+        }
+    }
+}
+
+#[cfg(debug_assertions)]
+fn demo_session(
+    port: String,
+    still: bool,
+    script: Option<String>,
+    lang: Option<Language>,
+) -> (Config, Session, engine::BusFactory) {
+    let config = Config {
+        port: Some(port.clone()),
+        address: reader::FACTORY_ADDRESS,
+        language: lang.unwrap_or_default(),
+        ..Config::default()
+    };
+    let bus: engine::BusFactory = Box::new(move || Box::new(demo::FakeBus::demo(&port, still)));
+    (config, Session::Demo { script }, bus)
+}
+
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
     let args = parse_args();
+
+    #[cfg(debug_assertions)]
+    if let Some(mode) = std::env::var_os("ODRFID_DEMO") {
+        let port = std::env::var("ODRFID_DEMO_PORT").unwrap_or_else(|_| "/dev/ttyDEMO0".into());
+        let script = if std::env::var("ODRFID_CONFIRM").as_deref() == Ok("reset") {
+            Some("reset".into())
+        } else {
+            std::env::var("ODRFID_DEMO_SCRIPT").ok()
+        };
+        let (config, session, bus) = demo_session(port, mode == "still", script, args.lang);
+        return run(config, session, bus, true, args.dfu);
+    } else if std::env::var_os("ODRFID_DEMO_SCRIPT").is_some() {
+        eprintln!("odrfid-tool-modbus: ODRFID_DEMO_SCRIPT requires ODRFID_DEMO=1 or still");
+        std::process::exit(2);
+    }
 
     let paths = Paths::new();
     if args.reset {
@@ -186,35 +237,17 @@ fn main() {
     }
     config.sanitize();
     let _ = config::save(&paths.config_file, &config);
+    let connect = explicit || args.dfu || config.auto_connect;
+    let bus: engine::BusFactory = Box::new(|| Box::new(serial::SystemBus));
+    run(config, Session::Hardware(paths), bus, connect, args.dfu);
+}
+
+fn run(config: Config, session: Session, bus: engine::BusFactory, connect: bool, dfu: bool) {
     i18n::set_language(config.language);
 
     let traffic = Traffic::default();
     let repaint = Repaint::default();
-    let bus: engine::BusFactory = Box::new(|| Box::new(serial::SystemBus));
-    // Debug builds can run without hardware on the emulated reader.
-    #[cfg(debug_assertions)]
-    let (bus, demo): (engine::BusFactory, Option<String>) =
-        if let Some(mode) = std::env::var_os("ODRFID_DEMO") {
-            let still = mode == "still";
-            // `ODRFID_DEMO_PORT` names the port, for screenshots.
-            let port = std::env::var("ODRFID_DEMO_PORT").unwrap_or_else(|_| "/dev/ttyDEMO0".into());
-            let name = port.clone();
-            (
-                Box::new(move || Box::new(demo::FakeBus::demo(&name, still))),
-                Some(port),
-            )
-        } else {
-            (bus, None)
-        };
-    #[cfg(debug_assertions)]
-    if let Some(port) = demo {
-        // The first demo reader sits at the factory address.
-        config.port = Some(port);
-        config.address = reader::FACTORY_ADDRESS;
-        config.scan_all = false;
-    }
     let engine = engine::spawn(bus, traffic.clone(), repaint.clone());
-    let connect = explicit || args.dfu || config.auto_connect;
 
     let mut viewport = eframe::egui::ViewportBuilder::default()
         .with_title(format!("odrfid-tool-modbus {}", app::APP_VERSION))
@@ -245,12 +278,40 @@ fn main() {
         options,
         Box::new(move |cc| {
             Ok(Box::new(app::App::new(
-                cc, config, paths, engine, traffic, repaint, connect, args.dfu,
+                cc, config, session, engine, traffic, repaint, connect, dfu,
             )))
         }),
     );
     if let Err(e) = result {
         eprintln!("odrfid-tool-modbus: cannot open the window: {e}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(all(test, debug_assertions))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn demo_uses_its_own_port_and_factory_line() {
+        let (config, session, bus) = demo_session(
+            "test-demo".into(),
+            true,
+            Some("commands".into()),
+            Some(Language::Ru),
+        );
+        assert!(session.config_file().is_none());
+        assert!(matches!(session, Session::Demo { script: Some(s) } if s == "commands"));
+        assert!(config.auto_connect && !config.scan_all);
+        assert_eq!(config.language, Language::Ru);
+        assert_eq!(config.line, Line::default());
+        let port = bus()
+            .open(config.port.as_deref().unwrap(), &config.line)
+            .unwrap();
+        let mut client = modbus::Client::new(port, config.line, config.address, Traffic::default());
+        let registers = client
+            .read_input(reader::input::IDENTITY, reader::input::IDENTITY_COUNT)
+            .unwrap();
+        assert!(reader::Identity::parse(&registers).unwrap().supported());
     }
 }

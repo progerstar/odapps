@@ -68,6 +68,7 @@ fn russian(en: &str) -> Option<&'static str> {
         "Timer suspended: the PC will not be restarted" => {
             "Таймер остановлен: ПК не будет перезагружен"
         }
+        "Timer suspension unconfirmed" => "Остановка таймера не подтверждена",
         "Hide to the tray" => "Свернуть в трей",
         "Quit" => "Выход",
         "Settings" => "Настройки",
@@ -124,6 +125,15 @@ fn russian(en: &str) -> Option<&'static str> {
         }
         "Run" => "Запустить",
         "Quit while the timer is running?" => "Выйти, пока таймер работает?",
+        "Saving settings may restart the timer." => {
+            "После записи настроек таймер может запуститься снова."
+        }
+        "A disconnected watchdog may still be counting down." => {
+            "Таймер отключённого Watchdog может работать."
+        }
+        "Watchdog {} disconnected during a write. Its timer may be running." => {
+            "Во время записи потеряна связь с Watchdog {}. Его таймер может работать."
+        }
         "Without heartbeats the watchdog restarts this PC in {} min." => {
             "Без сигналов Watchdog перезагрузит этот ПК через {} мин."
         }
@@ -195,6 +205,7 @@ fn russian(en: &str) -> Option<&'static str> {
             "Датчик МК измеряет температуру самого чипа: погрешность до ±5 °C, и он теплее воздуха, поэтому задайте порог с запасом."
         }
         "Saving…" => "Сохранение…",
+        "Write unconfirmed" => "Запись не подтверждена",
         "Not saved yet" => "Не сохранено",
         "Save to the watchdog" => "Записать в Watchdog",
         "Undo" => "Отменить",
@@ -305,6 +316,7 @@ fn russian(en: &str) -> Option<&'static str> {
         "Shut down requested" => "Отправлена команда «Выключение ПК»",
         "Self-test requested" => "Отправлена команда «Самотест»",
         "The watchdog is not connected" => "Watchdog не подключён",
+        "The watchdog changed. Command canceled." => "Watchdog сменился. Команда отменена.",
         "The command did not reach the watchdog" => "Команда не дошла до устройства",
         "Web server started at {}" => "Веб-сервер запущен: {}",
         "Cannot start the web server on port {}: {}" => {

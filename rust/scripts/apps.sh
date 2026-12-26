@@ -31,7 +31,7 @@ declare -gA APP_ICONS=(
 # shellcheck disable=SC2034
 declare -gA APP_DOCS=(
     [odrfid-tool-modbus]="https://unitx.pro/docs/rfid-nfc/odrfid-tool-modbus/"
-    [wdtmon-rs]="https://unitx.pro/docs/watchdog/manual/"
+    [wdtmon-rs]="https://unitx.pro/docs/watchdog/wdtmon-rs/"
     [unitx-netfinder]="https://github.com/progerstar/odapps/blob/main/rust/unitx-netfinder/README.md"
 )
 

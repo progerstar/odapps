@@ -361,7 +361,16 @@ impl Client {
         let expected = expected_len(pdu);
         let wire = self.line.char_time() * (request.len() + expected) as u32;
         let timeout = patience.base() + wire * 3 / 2 + self.frame_pause;
-        self.traffic.add(Dir::Tx, &request, self.background);
+        // TX records the attempt even if the driver fails before writing.
+        // Retain register addresses/counts for support, omit values and their CRC.
+        let public = match pdu[0] {
+            FC_READ_HOLDING | FC_READ_INPUT | FC_DEVICE_ID | FC_LOADER_INFO => request.len(),
+            FC_WRITE_SINGLE => 4,
+            FC_WRITE_MULTIPLE => 7,
+            FC_READ_WRITE => 11,
+            _ => 0,
+        };
+        self.traffic.add(Dir::Tx, &request, public, self.background);
         let result = self.port.exchange(&request, timeout);
         self.last = Instant::now();
         let answer = match result {
@@ -376,8 +385,16 @@ impl Client {
                 .note(crate::i18n::tr("no answer"), self.background);
             return Err(Error::Timeout);
         }
-        self.traffic.add(Dir::Rx, &answer, self.background);
         let checked = validate(self.address, pdu, &answer);
+        // The layout of a truncated, mismatched or corrupt reply is unknown.
+        let public = match (&checked, pdu[0]) {
+            (Err(Error::Exception(_)), _) | (Ok(_), FC_WRITE_MULTIPLE) => answer.len(),
+            (Ok(_), FC_WRITE_SINGLE) => 4,
+            (Ok(_), FC_READ_HOLDING | FC_READ_INPUT | FC_READ_WRITE) => 3,
+            (Ok(_), _) => 2,
+            _ => 0,
+        };
+        self.traffic.add(Dir::Rx, &answer, public, self.background);
         if let Err(e) = &checked
             && !matches!(e, Error::Exception(_))
         {
@@ -543,6 +560,63 @@ pub fn validate(address: u8, request: &[u8], answer: &[u8]) -> Result<Vec<u8>, E
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::demo::FakeBus;
+    use crate::reader::holding;
+    use crate::serial::Bus;
+    use crate::traffic::{Export, export};
+
+    #[test]
+    fn masked_log_hides_settings_in_both_directions_and_command_data() {
+        let mut bus = FakeBus::demo("demo", true);
+        let log = Traffic::default();
+        let port = bus.open("demo", &Line::default()).unwrap();
+        let mut c = Client::new(port, Line::default(), 1, log.clone());
+        let test_data = [0xABCD, 0x1234];
+        c.write_multiple(holding::SETTINGS + 8, &test_data).unwrap();
+        c.read_holding(holding::SETTINGS, holding::SETTINGS_COUNT)
+            .unwrap();
+        c.read_write(
+            holding::SETTINGS,
+            holding::SETTINGS_COUNT,
+            holding::SETTINGS + 8,
+            &test_data,
+            Patience::Normal,
+        )
+        .unwrap();
+        let entries = log.snapshot(false);
+        let raw = export(&entries, Export::Full);
+        assert_eq!(raw.matches("AB CD 12 34").count(), 4);
+        let masked = export(&entries, Export::Masked);
+        assert!(!masked.contains("AB CD"));
+        assert!(masked.contains("01 10 02 08 00 02 04 [masked]"));
+        assert!(masked.contains("01 03 34 [masked]"));
+        assert!(masked.contains("01 17 02 00 00 1A 02 08 00 02 04 [masked]"));
+        assert!(masked.contains("01 17 34 [masked]"));
+        // A reply must stay masked even when its request has fallen out of the log.
+        assert!(!export(&entries[5..], Export::Masked).contains("12 34"));
+    }
+
+    #[test]
+    fn masked_log_does_not_expose_unrecognized_replies() {
+        struct BrokenPort;
+        impl Port for BrokenPort {
+            fn exchange(&mut self, _: &[u8], _: Duration) -> Result<Vec<u8>, String> {
+                Ok(vec![0xAB, 0xCD, 0x12, 0x34])
+            }
+            fn set_line(&mut self, _: &Line) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let log = Traffic::default();
+        let mut c = Client::new(Box::new(BrokenPort), Line::default(), 1, log.clone());
+        assert!(
+            c.read_holding(holding::SETTINGS, holding::SETTINGS_COUNT)
+                .is_err()
+        );
+        let entries = log.snapshot(true);
+        assert!(export(&entries, Export::Full).contains("AB CD 12 34"));
+        assert!(export(&entries, Export::Masked).contains("\t<<\t[masked]\n"));
+    }
 
     #[test]
     fn crc_of_known_frames() {

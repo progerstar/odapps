@@ -81,10 +81,26 @@ pub enum WindowMode {
     HideInPlace,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Confirm {
-    Test(Command),
+    Test(Command, String),
     Quit,
+}
+
+impl Confirm {
+    fn test(command: Command, st: &Status) -> Option<Self> {
+        st.serial
+            .as_ref()
+            .filter(|_| st.has_tests())
+            .map(|serial| Self::Test(command, serial.clone()))
+    }
+
+    fn valid(&self, st: &Status) -> bool {
+        match self {
+            Self::Test(_, serial) => st.has_tests() && st.serving(serial),
+            Self::Quit => true,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -244,7 +260,10 @@ impl Shared {
     }
 
     pub fn quit_needs_confirmation(&self) -> bool {
-        self.config.confirm_quit && self.engine.status().timer_left_running().is_some()
+        let st = self.engine.status();
+        // A requested pause that has not been restored yet is unexpected,
+        // even if the usual prompt for a running timer is disabled.
+        (self.config.confirm_quit || self.config.timer_paused) && st.timer_left_running().is_some()
     }
 
     pub(crate) fn flash(&mut self, ok: bool, text: impl Into<String>) {
@@ -307,7 +326,10 @@ impl WdtApp {
         #[cfg(debug_assertions)]
         {
             match std::env::var("WDTMON_CONFIRM").as_deref() {
-                Ok("reset") => sh.ui.confirm = Some(Confirm::Test(Command::TestReset)),
+                Ok("reset") => {
+                    let confirm = Confirm::test(Command::TestReset, &sh.engine.status());
+                    sh.ui.confirm = confirm;
+                }
                 Ok("quit") => sh.ui.confirm = Some(Confirm::Quit),
                 _ => {}
             }
@@ -368,14 +390,13 @@ impl WdtApp {
             TrayAction::Hide => self.set_visible(ctx, sh, false),
             TrayAction::TestReset | TrayAction::TestPowerCycle => {
                 self.set_visible(ctx, sh, true);
-                if sh.engine.status().has_tests() {
-                    let command = if action == TrayAction::TestReset {
-                        Command::TestReset
-                    } else {
-                        Command::TestPowerCycle
-                    };
-                    sh.ui.confirm = Some(Confirm::Test(command));
+                let command = if action == TrayAction::TestReset {
+                    Command::TestReset
                 } else {
+                    Command::TestPowerCycle
+                };
+                sh.ui.confirm = Confirm::test(command, &sh.engine.status());
+                if sh.ui.confirm.is_none() {
                     sh.flash(false, tr("The watchdog is not connected"));
                 }
             }
@@ -535,6 +556,12 @@ impl eframe::App for WdtApp {
         let shared = self.shared.clone();
         let mut sh = shared.borrow_mut();
         let st = sh.engine.status().clone();
+        // In Auto mode a different Pro2 can take over between two frames.
+        // Cancel before processing a click on the previous question.
+        if sh.ui.confirm.as_ref().is_some_and(|c| !c.valid(&st)) {
+            sh.ui.confirm = None;
+            sh.flash(false, tr("The watchdog changed. Command canceled."));
+        }
         let p = pal(ui);
         let full = ui.max_rect();
         ui.painter().rect_filled(full, 0.0, p.base);
@@ -576,13 +603,6 @@ impl eframe::App for WdtApp {
         }
         ui.painter()
             .rect_stroke(full, 0.0, Stroke::new(1.0, p.line), StrokeKind::Inside);
-
-        if let Some(confirm) = sh.ui.confirm
-            && !confirm_valid(confirm, &st)
-        {
-            // The device went away or changed under the question.
-            sh.ui.confirm = None;
-        }
     }
 }
 
@@ -614,13 +634,6 @@ fn debug_screenshot(ctx: &egui::Context) {
     ctx.request_repaint_after(Duration::from_millis(200));
 }
 
-fn confirm_valid(confirm: Confirm, st: &Status) -> bool {
-    match confirm {
-        Confirm::Test(_) => st.has_tests(),
-        Confirm::Quit => true,
-    }
-}
-
 // ---- the strip -------------------------------------------------------------
 
 /// How the current state is shown.
@@ -640,6 +653,12 @@ fn look(st: &Status, sh: &Shared) -> Look {
             glyph::PAUSE,
             false,
             tr("Timer suspended: the PC will not be restarted").to_string(),
+        ),
+        Link::Connected if sh.config.timer_paused && st.writing == Writing::Unconfirmed => (
+            Tone::Alert,
+            glyph::WARNING,
+            false,
+            tr("Timer suspension unconfirmed").to_string(),
         ),
         Link::Connected => match st.last_beat {
             Some(t) => {
@@ -782,7 +801,7 @@ impl WdtApp {
             Pos2::new(disc.right() + 8.0, full.top() + 12.0),
             Pos2::new(full.right() - 14.0, full.bottom() - 12.0),
         );
-        match sh.ui.confirm {
+        match sh.ui.confirm.clone() {
             Some(confirm) => self.confirm_view(ui, info, sh, st, confirm),
             None => self.info_view(ui, info, sh, st, &look),
         }
@@ -929,7 +948,7 @@ impl WdtApp {
                     ask = Some(Command::TestReset);
                 }
                 if let Some(c) = ask {
-                    sh.ui.confirm = Some(Confirm::Test(c));
+                    sh.ui.confirm = Confirm::test(c, st);
                 }
             });
         }
@@ -955,30 +974,43 @@ impl WdtApp {
         let p = pal(ui);
         let ctx = ui.ctx().clone();
         let (title, text, action) = match confirm {
-            Confirm::Test(Command::TestReset) => (
+            Confirm::Test(Command::TestReset, _) => (
                 tr("Reset the PC now?"),
                 tr("The watchdog presses the reset button of this PC."),
                 tr("Reset"),
             ),
-            Confirm::Test(Command::TestPowerCycle) => (
+            Confirm::Test(Command::TestPowerCycle, _) => (
                 tr("Power-cycle the PC now?"),
                 tr("The power is cut and restored; unsaved work is lost."),
                 tr("Hard reset"),
             ),
-            Confirm::Test(Command::TestShutdown) => (
+            Confirm::Test(Command::TestShutdown, _) => (
                 tr("Shut down the PC now?"),
                 tr("The watchdog holds the power button until the PC turns off."),
                 tr("Shut down"),
             ),
-            Confirm::Test(_) => (
+            Confirm::Test(..) => (
                 tr("Run the self-test?"),
                 tr("LEDs blink, CH1 and CH2 pulse for 200 ms: wired channels act on the PC."),
                 tr("Run"),
             ),
+            Confirm::Quit if st.interrupted_write => (
+                tr("Quit"),
+                tr("A disconnected watchdog may still be counting down."),
+                "",
+            ),
+            Confirm::Quit if st.write_in_progress() => {
+                (tr("Quit"), tr("Saving settings may restart the timer."), "")
+            }
+            Confirm::Quit if st.connected() && st.paused => (
+                tr("Quit"),
+                tr("Timer suspended: the PC will not be restarted"),
+                "",
+            ),
             Confirm::Quit => (tr("Quit while the timer is running?"), "", ""),
         };
         let text = match confirm {
-            Confirm::Quit => match st.timer_left_running() {
+            Confirm::Quit if text.is_empty() => match st.timer_left_running() {
                 Some(m) if m > 0 => trf(
                     "Without heartbeats the watchdog restarts this PC in {} min.",
                     &[&m],
@@ -1023,9 +1055,9 @@ impl WdtApp {
                 .layout(Layout::left_to_right(Align::Center)),
             |ui| {
                 match confirm {
-                    Confirm::Test(command) => {
+                    Confirm::Test(command, serial) => {
                         if style::button(ui, Kind::Danger, action).clicked() {
-                            sh.engine.send(Request::Command(command));
+                            sh.engine.send(Request::Command { serial, command });
                             sh.ui.confirm = None;
                         }
                     }
@@ -1249,16 +1281,18 @@ fn drawer(ui: &mut Ui, sh: &mut Shared, st: &Status) {
         });
         if sh.config.timer_paused {
             style::note(ui, Tone::Caution, glyph::WARNING, |ui| {
-                ui.label(tr(
-                    "While the timer is suspended, the watchdog does not restart a hung PC.",
-                ));
+                ui.label(if st.connected() && st.paused {
+                    tr("While the timer is suspended, the watchdog does not restart a hung PC.")
+                } else {
+                    tr("Timer suspension unconfirmed")
+                });
             });
             ui.add_space(4.0);
         }
         ui.add_enabled_ui(st.has_tests(), |ui| {
             row(ui, glyph::FLASK, tr("Self-test"), |ui| {
                 if style::button(ui, Kind::Plain, tr("Run…")).clicked() {
-                    sh.ui.confirm = Some(Confirm::Test(Command::SelfTest));
+                    sh.ui.confirm = Confirm::test(Command::SelfTest, st);
                 }
             });
         });
@@ -1477,7 +1511,7 @@ fn device_settings(ui: &mut Ui, sh: &mut Shared, st: &Status) {
         _ => (device, device),
     };
     let writable = st.writing != Writing::Unsupported;
-    let saving = st.writing == Writing::Saving;
+    let saving = st.writing == Writing::Saving || st.queued_writes != 0;
 
     ui.add_space(6.0);
     heading(ui, tr("Device settings"));
@@ -1572,6 +1606,8 @@ fn device_settings(ui: &mut Ui, sh: &mut Shared, st: &Status) {
     let dirty = edit != base;
     let state = if saving {
         tr("Saving…")
+    } else if st.writing == Writing::Unconfirmed {
+        tr("Write unconfirmed")
     } else if dirty {
         tr("Not saved yet")
     } else {
@@ -1580,13 +1616,16 @@ fn device_settings(ui: &mut Ui, sh: &mut Shared, st: &Status) {
     ui.add_space(4.0);
     row(ui, "", state, |ui| {
         if ui
-            .add_enabled_ui(writable && dirty && !saving, |ui| {
+            .add_enabled_ui(writable && dirty && !st.write_in_progress(), |ui| {
                 style::button(ui, Kind::Primary, tr("Save to the watchdog"))
             })
             .inner
             .clicked()
         {
-            sh.engine.send(Request::WriteSettings(edit));
+            sh.engine.send(Request::WriteSettings {
+                serial: serial.clone(),
+                settings: edit,
+            });
         }
         if ui
             .add_enabled_ui(dirty && !saving, |ui| {
@@ -1662,4 +1701,25 @@ fn access_help(ui: &mut Ui, sh: &mut Shared) {
         }
     });
     ui.add_space(4.0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_test_question_belongs_to_one_watchdog() {
+        let mut st = Status {
+            link: Link::Connected,
+            firmware: crate::hid::Firmware::parse(b"\x021.8U"),
+            serial: Some("AAA".into()),
+            ..Default::default()
+        };
+        let question = Confirm::test(Command::TestReset, &st).unwrap();
+        assert!(question.valid(&st));
+        st.serial = Some("BBB".into());
+        assert!(!question.valid(&st));
+        st.link = Link::NoDevice;
+        assert!(Confirm::test(Command::TestReset, &st).is_none());
+    }
 }

@@ -278,17 +278,35 @@ fn main() {
     let mut sh = shared.borrow_mut();
     // The window already suspended the timer; this repeats it in case the
     // watchdog reconnected since, which resumes it.
-    let suspended = sh.engine.shutdown(suspend);
-    if suspend && !suspended {
-        journal.warn(i18n::tr(
-            "The watchdog timer could not be suspended before exit",
-        ));
+    if !sh.engine.shutdown(suspend) {
+        journal.warn(if suspend || sh.config.timer_paused {
+            i18n::tr("The watchdog timer could not be suspended before exit")
+        } else {
+            i18n::tr("The watchdog did not confirm the settings")
+        });
     }
     journal.info(i18n::tr("Application closed"));
     #[cfg(target_os = "linux")]
     {
         sh.tray = None;
         drop(tray);
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum AfterWindow {
+    Quit,
+    WaitInTray,
+    Reopen,
+}
+
+fn after_window(mode: WindowMode, quit: Option<bool>, tray_available: bool) -> AfterWindow {
+    if quit.is_some() || mode == WindowMode::HideInPlace {
+        AfterWindow::Quit
+    } else if tray_available {
+        AfterWindow::WaitInTray
+    } else {
+        AfterWindow::Reopen
     }
 }
 
@@ -315,17 +333,24 @@ fn run_windows(shared: &Rc<RefCell<Shared>>, start_hidden: bool) {
             if let Err(e) = result {
                 log::error!("window: {e}");
                 eprintln!("wdtmon-rs: cannot open the window: {e}");
-                if !tray {
+                if !shared.borrow().tray_available() {
                     return;
                 }
             }
         }
-        if mode == WindowMode::HideInPlace || !tray || shared.borrow().quit.is_some() {
-            return;
-        }
-        #[cfg(target_os = "linux")]
-        if let Some(t) = &shared.borrow().tray {
-            t.set_window_visible(false);
+        {
+            let sh = shared.borrow();
+            #[cfg(target_os = "linux")]
+            if let Some(t) = &sh.tray {
+                t.set_window_visible(false);
+            }
+            // The panel may have appeared or disappeared while the window
+            // was open. Never interpret a hide request as a quit.
+            match after_window(mode, sh.quit, sh.tray_available()) {
+                AfterWindow::Quit => return,
+                AfterWindow::Reopen => continue,
+                AfterWindow::WaitInTray => {}
+            }
         }
         // Closed to the tray: wait for something that needs the window.
         loop {
@@ -352,5 +377,23 @@ fn run_windows(shared: &Rc<RefCell<Shared>>, start_hidden: bool) {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hiding_uses_the_current_tray_state() {
+        let mode = WindowMode::ReturnOnHide;
+        assert_eq!(after_window(mode, None, true), AfterWindow::WaitInTray);
+        assert_eq!(after_window(mode, None, false), AfterWindow::Reopen);
+        assert_eq!(after_window(mode, Some(false), true), AfterWindow::Quit);
+        assert_eq!(after_window(mode, Some(true), false), AfterWindow::Quit);
+        assert_eq!(
+            after_window(WindowMode::HideInPlace, None, true),
+            AfterWindow::Quit
+        );
     }
 }

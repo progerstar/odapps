@@ -115,7 +115,9 @@ mod linux {
 
         fn watcher_offline(&self, reason: ksni::OfflineReason) -> bool {
             log::warn!("system tray went away: {reason:?}");
-            self.online.store(false, Ordering::Relaxed);
+            if self.online.swap(false, Ordering::Relaxed) && !self.window_visible {
+                (self.sink)(TrayAction::Show);
+            }
             true
         }
 
@@ -190,6 +192,24 @@ mod linux {
         fn drop(&mut self) {
             self.handle.shutdown().wait();
         }
+    }
+
+    #[test]
+    fn losing_the_tray_brings_back_a_hidden_window() {
+        use ksni::Tray as _;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut sni = Sni {
+            health: Health::Unknown,
+            window_visible: true,
+            sink: Arc::new(move |action| tx.send(action).unwrap()),
+            online: Arc::new(AtomicBool::new(false)),
+        };
+        sni.watcher_online();
+        assert!(sni.online.load(Ordering::Relaxed));
+        sni.window_visible = false;
+        assert!(sni.watcher_offline(ksni::OfflineReason::No));
+        assert!(!sni.online.load(Ordering::Relaxed));
+        assert_eq!(rx.try_recv().unwrap(), TrayAction::Show);
     }
 }
 
